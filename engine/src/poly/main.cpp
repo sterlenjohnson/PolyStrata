@@ -609,7 +609,7 @@ struct Session {
         const uint64_t avail_b = avail.value_or(0);
         const uint64_t soft_b = ram_policy->soft_floor_bytes();
         const bool severe = avail_b < ram_policy->floor_bytes() / 2;
-        if (avail && severe) kept.clear_auto_prefixes();
+        bool trimmed = false;
         size_t eng_freed = 0;
         if (severe || force || !has_mild_shrink_ || ms_since(last_mild_shrink_) >= 5000.0) {
             const size_t target =
@@ -617,13 +617,23 @@ struct Session {
                        : (size_t) std::min<uint64_t>(
                              (avail_b < soft_b ? (soft_b - avail_b) : 0) + (uint64_t(256) << 20), SIZE_MAX);
             eng_freed = engine.shrink_host_ram(target);
+            trimmed = true;
             if (eng_freed > 0) {
                 last_mild_shrink_ = now;
                 has_mild_shrink_ = true;
             }
         }
-        const size_t evicted = kept.evict_to_ram_budget(soft_b);
-        if (eng_freed > 0 && evicted == 0) {
+        const auto after = strata::core::available_host_bytes();
+        size_t evicted = 0;
+        if (!(after && *after >= soft_b)) {
+            if (avail && severe) kept.clear_auto_prefixes();
+            evicted = kept.evict_to_ram_budget(soft_b);
+        }
+        if (trimmed && avail && *avail < soft_b && after && *after >= soft_b) {
+            std::fprintf(stderr, "strata-poly: host RAM recovered after engine trim: %llu -> %llu MiB (floor %llu MiB)\n",
+                         (unsigned long long) (*avail >> 20), (unsigned long long) (*after >> 20),
+                         (unsigned long long) (soft_b >> 20));
+        } else if (eng_freed > 0 && evicted == 0) {
             std::fprintf(stderr,
                          "strata-poly: host RAM pressure (avail=%llu MiB < soft_floor=%llu MiB): "
                          "released %zu MiB of engine host buffers\n",
