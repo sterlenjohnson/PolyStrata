@@ -341,6 +341,32 @@ you use all the time stay on the counter, and the rest waits in the pantry.
 
 Each model's diagram and how it works: [docs/HOW_IT_WORKS_MODELS.md](docs/HOW_IT_WORKS_MODELS.md).
 
+## Fork note: Radeon Pro 5600M (gfx1011) vs llama.cpp
+
+*This section is specific to this fork (`sterlenjohnson/PolyStrata`); it is not upstream content.*
+
+The Radeon Pro 5600M (Navi 12, `gfx1011`, 8 GB) is an Apple-only RDNA1 card that AMD's ROCm never
+shipped rocBLAS kernels for. This fork carries the changes that make PolyStrata run on it at full
+speed (branch `gfx1011-rdna1-support`): the RDNA1 int8 prompt kernel enabled on gfx1011/gfx1012 as
+well as gfx1010, large projections routed to the tile kernel on gfx1011 builds (rocBLAS has no
+gfx1011 library; aliased libraries initialize but launch nothing), plus a generated native gfx1011
+rocBLAS Tensile library for the stock FP16 path. Measured on one 5600M (Linux, ROCm 7.2, 40 W cap,
+Qwen4-35B-A3B UD-IQ2_XS, ~2K-token prompt + 256 generated, cooled starts):
+
+| Engine on the 5600M | Prompt | Decode |
+| --- | ---: | ---: |
+| PolyStrata HIP, FP32/q8 path (`STRATA_HIP_PREFILL_FP32=2 --kv q8_0`) | 996-1,020 tok/s | 56-58 tok/s |
+| PolyStrata HIP, default FP16 path + native gfx1011 rocBLAS | 956-984 tok/s | 59 tok/s |
+| llama.cpp Vulkan (RADV, best tuned config) | 356-395 tok/s | 30.4-31.5 tok/s |
+
+That is roughly **2.5-2.9x the prefill** and **1.9x the decode** of the best llama.cpp Vulkan config
+on the same machine and model. Caveats: decode includes the model's embedded MTP drafting (on a
+repetitive wikitext prompt acceptance runs high; with drafting off PolyStrata measured 36.8 tok/s
+decode at 8K context, still ahead of llama.cpp here); PolyStrata output quality has not yet been
+perplexity-gated against llama.cpp (continuations were coherent in testing); sustained HIP load
+runs the junction at 101-105 C. Details and the rocBLAS generation recipe are in the gfx1011
+section of [docs/OLDER_GPUS.md](docs/OLDER_GPUS.md) on the branch above.
+
 ## Built on PolyStrata
 
 <p align="center"><a href="https://github.com/simplexai-labs/linger"><img src="https://raw.githubusercontent.com/simplexai-labs/linger/main/assets/linger-story.webp" width="820" alt="Linger in 28 seconds: a laptop opens, sets up a local model and connects apps. Mail, chats and meetings become shared memory. One request assembles an agent team; an agent uses the browser and waits for approval before sending an email. A timely reminder leads to a calendar booking, then the laptop closes."></a><br>
