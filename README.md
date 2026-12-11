@@ -10,7 +10,8 @@
 >   — first full-131k completion on this card (llama.cpp q8 KV died at ~29.7k)
 > - UD vs GSQ-IQ3_XXS scaling 2K→131K (cold/warm, TTFT + chart):
 >   [details below](#scaling-2k-to-131k-context-cold-and-warm-ud-vs-gsq)
-> - Watt sweep @131K: 20–30 W done (equilibrium +~0.4 °C/W, no governor pauses); 35–50 W landing
+> - Watt sweep @131K: 20–45 W done (equilibrium +~0.4 °C/W to 30 W, then plateau ~103 °C;
+>   no governor pauses at any cap); 50 W landing
 > - Upstream PR: [simplexai-labs/PolyStrata#638](https://github.com/simplexai-labs/PolyStrata/pull/638)
 > · 40 W cap unlock (t2/Fedora): [5600m-power-unlock-linux](https://github.com/sterlenjohnson/5600m-power-unlock-linux)
 
@@ -438,11 +439,26 @@ decode): governor stalls would appear here.
 | 20 W | 321.8 | 17.47 | 92.0 | 88.5 | 0.8 s |
 | 25 W | 410.4 | 20.41 | 94.0 | 90.8 | 0.8 s |
 | 30 W | 433.9 | 19.42 | 98.0 | 92.2 | 0.7 s |
+| 35 W | 614.4 | 31.83 | 102.0 | 97.2 | 0.9 s |
+| 40 W | 572.4 | 26.36 | 105.0 | 103.1 | 1.0 s |
+| 45 W | 807.5 | 27.27 | 106.0 | 102.3 | 2.2 s |
 
-35–50 W rows land as the sweep completes this session; equilibrium temperature rises only
-~0.4–0.5 °C/W in the measured range while prefill scales +28%/+6% per 5 W step — the card is
-power-limited, not thermals-limited, until the cap approaches 40 W+, where peaks reach
-105–106 °C with clock trim absorbed in the averaged rates.
+(50 W row lands when that run completes — minutes after this writing.)
+
+**What "pause residual" means, and why it matters.** Each run's wall-clock time is compared
+against the sum of the engine's own timed segments (load + prefill + decode). Time the engine
+cannot account for lands in the residual — and that is exactly where a *governor pause* would
+appear: when the SMC thermal governor decides the die is too hot, it can halt compute entirely
+for seconds at a time until temperatures recover (stop-and-go progress, visible externally as
+multi-second stalls). Earlier llama.cpp/Vulkan sessions on this chassis at a 50 W cap measured
+pauses of tens of seconds inside long prefills. Here the residual is 0.7–2.2 s on 187–437 s
+runs at *every* cap, 20 W through 45 W: **no governor pauses at all**. The 105–106 °C peaks at
+40 W+ are absorbed as smooth clock trim inside the averaged tok/s rates — the SMC slows the
+clocks instead of stopping work. Equilibrium temperature (mean of the last 60 s) rises only
+~0.4–0.5 °C/W from 20–30 W, then plateaus at the ~103 °C SMC ceiling from 40 W up, which is
+also where decode saturates (~26–32 tok/s): past ~35 W you are buying prefill clocks, not
+decode, and paying for it in junction temperature. (Prefill's non-monotonic 35→40→45 W path
+614→572→808 reflects session cache drift, not cap physics — see the scaling notes above.)
 
 ## Built on PolyStrata
 
