@@ -1,17 +1,22 @@
 > **This fork — Radeon Pro 5600M (`gfx1011`) support, measured.** The 5600M (Navi 12) in the
 > MacBook Pro 16,4 has no upstream rocBLAS library; this fork carries the RDNA1 int8-gate and
 > projection patches plus a generated native gfx1011 rocBLAS library that make PolyStrata run
-> on it at full speed.
+> on it.
 >
-> **Highlights** (5600M, 40 W cap unless noted; details and tables further down):
-> - ~2K prompt: **1,008 tok/s prefill / 57 tok/s decode** vs best llama.cpp Vulkan config
->   356–395 / 30.4–31.5 on the same machine and model (~2.5–2.9× prefill, ~1.9× decode)
-> - **131,072 context completes**: 613.6 tok/s prefill over 130,816 tokens, 26.29 tok/s decode
->   — first full-131k completion on this card (llama.cpp q8 KV died at ~29.7k)
-> - UD vs GSQ-IQ3_XXS scaling 2K→131K (cold/warm, TTFT + chart):
->   [details below](#scaling-2k-to-131k-context-cold-and-warm-ud-vs-gsq)
-> - Watt sweep @131K: 20–50 W in 5 W steps + 33/34/37 W fill-ins (decode saturates
->   ~24–32 tok/s at 33–35 W, equilibrium plateau ~103 °C, no governor pauses ≤2.6 s at any cap)
+> **Correction (2026-12-11):** every 5600M number this fork published before 2026-12-11
+> (about 1,000 tok/s prefill / 57 decode at 2K, the 131K completion, the UD vs GSQ scaling
+> tables and the watt sweep) came from a build where the int8 prompt kernel compiled **empty**
+> for gfx1011: the prompt's expert products were never written and the model answered from a
+> corrupted state (a wikitext prompt continued as `6 7 8 9 ...`, which MTP then guessed almost
+> perfectly). Those numbers are withdrawn. The fix (gfx1011/gfx1012 added to the device-side
+> `I8M_DOT4` list) is on branch `gfx1011-rdna1-support` and in PR #638.
+>
+> **Highlights** (5600M, 40 W cap, corrected build):
+> - ~2K wikitext prompt: **560–572 tok/s prefill / 34–36 tok/s decode** vs best llama.cpp
+>   Vulkan config 356–395 / 30.4–31.5 on the same machine and model (~1.5× prefill, ~1.15× decode)
+> - Quality gate passed: forced-continuation approx. perplexity 5.68 (int8 kernel) vs 5.74
+>   (FP16 halves), same top-1 agreement
+> - Long-context, scaling and watt-sweep results: withdrawn, to be re-measured on the fixed build
 > - Upstream PR: [simplexai-labs/PolyStrata#638](https://github.com/simplexai-labs/PolyStrata/pull/638)
 > · 40 W cap unlock (t2/Fedora): [5600m-power-unlock-linux](https://github.com/sterlenjohnson/5600m-power-unlock-linux)
 
@@ -22,113 +27,37 @@
 *This section is specific to this fork (`sterlenjohnson/PolyStrata`); it is not upstream content.*
 
 The Radeon Pro 5600M (Navi 12, `gfx1011`, 8 GB) is an Apple-only RDNA1 card that AMD's ROCm never
-shipped rocBLAS kernels for. This fork carries the changes that make PolyStrata run on it at full
-speed (branch `gfx1011-rdna1-support`): the RDNA1 int8 prompt kernel enabled on gfx1011/gfx1012 as
-well as gfx1010, large projections routed to the tile kernel on gfx1011 builds (rocBLAS has no
-gfx1011 library; aliased libraries initialize but launch nothing), plus a generated native gfx1011
-rocBLAS Tensile library for the stock FP16 path. Measured on one 5600M MacBook Pro 16,4
-(16-inch, Core i9-9880H 8-core/16-thread, 16 GB RAM, Radeon Pro 5600M 8 GB HBM2; Linux 7.3.4
-t2 kernel, ROCm 7.2, 40 W cap, Qwen4-35B-A3B UD-IQ2_XS, ~2K-token prompt + 256 generated,
-cooled starts):
+shipped rocBLAS kernels for. This fork carries the changes that make PolyStrata run on it
+(branch `gfx1011-rdna1-support`): the RDNA1 int8 prompt kernel enabled on gfx1011/gfx1012 as
+well as gfx1010 (host gate **and** device-side kernel body), large projections routed to the tile
+kernel on gfx1011 builds (rocBLAS has no gfx1011 library; aliased libraries initialize but launch
+nothing), plus a generated native gfx1011 rocBLAS Tensile library for the stock FP16 path.
+Measured on one 5600M MacBook Pro 16,4 (16-inch, Core i9-9880H 8-core/16-thread, 16 GB RAM,
+Radeon Pro 5600M 8 GB HBM2; Linux 7.3.4 t2 kernel, ROCm 7.2, 40 W cap, Qwen4-35B-A3B
+UD-IQ2_XS, 1,973-token wikitext prompt + 128-256 generated, embedded MTP on, cooled starts):
 
 | Engine on the 5600M | Prompt | Decode |
 | --- | ---: | ---: |
-| PolyStrata HIP, FP32/q8 path (`STRATA_HIP_PREFILL_FP32=2 --kv q8_0`) | 996-1,020 tok/s | 56-58 tok/s |
-| PolyStrata HIP, default FP16 path + native gfx1011 rocBLAS | 956-984 tok/s | 59 tok/s |
+| PolyStrata HIP, FP32/q8 path (`STRATA_HIP_PREFILL_FP32=2 --kv q8_0`) | 560-572 tok/s | 34-36 tok/s |
+| PolyStrata HIP, default FP16 path + native gfx1011 rocBLAS | 552-562 tok/s | 32-34 tok/s |
+| PolyStrata HIP, int8 kernel off (`STRATA_PF_I8MMA=0`, FP16 halves) | 156-163 tok/s | 30-33 tok/s |
 | llama.cpp Vulkan (RADV, best tuned config) | 356-395 tok/s | 30.4-31.5 tok/s |
 
-That is roughly **2.5-2.9x the prefill** and **1.9x the decode** of the best llama.cpp Vulkan config
-on the same machine and model. Caveats: decode includes the model's embedded MTP drafting (on a
-repetitive wikitext prompt acceptance runs high; with drafting off PolyStrata measured 36.8 tok/s
-decode at 8K context, still ahead of llama.cpp here); PolyStrata output quality has not yet been
-perplexity-gated against llama.cpp (continuations were coherent in testing); sustained HIP load
-runs the junction at 101-105 C. All numbers are at a fixed 40 W dGPU cap — the watt-level cap
-control this card lost on the 7.3 kernel, restored by the companion repo
+That is roughly **1.5x the prefill** and **1.15x the decode** of the best llama.cpp Vulkan config
+on the same machine and model. Quality: with the 1,717-token prefix as prompt and the next 256
+wikitext tokens forced (`--follow`, `--top-probs 100`), approximate perplexity is 5.68 on the
+int8 path, 5.74 on FP16 halves and 5.69 on the default path, with identical top-1 agreement.
+Sustained HIP load runs the junction above 100 C at 40 W. All numbers are at a fixed 40 W dGPU
+cap — the watt-level cap control this card lost on the 7.3 kernel, restored by the companion repo
 [5600m-power-unlock-linux](https://github.com/sterlenjohnson/5600m-power-unlock-linux)
 (blacklist the upstream macsmc drivers so `t2smc` binds the SMC again, plus a patched amdgpu
 PPT floor that restores the 20-50 W range; install, LACT single-writer note and rollback there).
-Details and the rocBLAS generation recipe are in the gfx1011
-section of [docs/OLDER_GPUS.md](docs/OLDER_GPUS.md) on the branch above.
+Details and the rocBLAS generation recipe are in the gfx1011 section of
+[docs/OLDER_GPUS.md](docs/OLDER_GPUS.md) on the branch above.
 
-### Scaling: 2K to 131K context, cold and warm (UD vs GSQ)
-
-Same machine and config (FP32/q8, 8 CPU threads, 40 W cap, cooled ≤65 C starts); prompts are
-prefixes of one tokenized corpus, +256 generated. Cold = first-touch pass per length, warm =
-pages-resident pass. TTFT = load + prefill + first-token step. GSQ runs use the UD shard's PLE
-table via `--ple-gguf` (interchangeable n-gram), no separate n-gram download.
-
-![5600M scaling: prefill and decode vs context, UD vs GSQ](docs/5600m-scaling.svg)
-
-UD-IQ2_XS:
-
-| Ctx | Cold pp | Cold tg | Cold TTFT | Warm pp | Warm tg | Warm TTFT |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2,048 | 230.5 | 22.55 | 22.4 s | 397.9 | 56.94 | 15.7 s |
-| 8,192 | 482.8 | 58.89 | 28.7 s | 888.1 | 57.70 | 14.1 s |
-| 32,768 | 864.5 | 48.32 | 49.8 s | 932.3 | 47.71 | 41.0 s |
-| 65,536 | 775.2 | 32.05 | 96.0 s | 801.9 | 30.35 | 93.0 s |
-| 130,816 | 561.1 | 32.38 | 245.3 s | 644.8 | 27.52 | 217.5 s |
-
-GSQ-RCO-IQ3_XXS:
-
-| Ctx | Cold pp | Cold tg | Cold TTFT | Warm pp | Warm tg | Warm TTFT |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2,048 | 107.4 | 45.11 | 31.2 s | 322.1 | 50.72 | 15.8 s |
-| 8,192 | 800.6 | 29.99 | 19.4 s | 821.8 | 23.84 | 19.4 s |
-| 32,768 | 841.3 | 24.19 | 47.8 s | 832.6 | 24.65 | 49.2 s |
-| 65,536 | 653.0 | 17.17 | 109.7 s | 619.6 | 12.38 | 116.2 s |
-| 130,816 | 541.3 | 15.91 | 251.9 s | 429.9 | 7.32 | 317.6 s |
-
-Reading notes: cold costs most at small context (page-cache + expert staging), fading by 32K;
-decode falls with depth on both (KV reads dominate), GSQ's much faster (acceptance decays
-194/196 → 107/152 and its greedy output is run-dependent on this engine — UD is bit-stable);
-session drift is real at these depths (identical-config bookends spanned ±30% prefill), so
-treat single rows as ±10-30% bands, not points.
-
-### Watt sweep at 131K (UD)
-
-Cap stepped 20 W → 50 W in 5 W increments (passwordless `set-cap` helper in the unlock repo
-linked above), same 130,816-token prompt per step. Pause residual = wall − (load + prefill +
-decode): governor stalls would appear here.
-
-| Cap | Prefill tok/s | Decode tok/s | Peak °C | Equil. °C | Pause residual |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 20 W | 321.8 | 17.47 | 92.0 | 88.5 | 0.8 s |
-| 25 W | 410.4 | 20.41 | 94.0 | 90.8 | 0.8 s |
-| 30 W | 433.9 | 19.42 | 98.0 | 92.2 | 0.7 s |
-| 33 W | 519.2 | 30.58 | 96.0 | 90.0 | 0.8 s |
-| 34 W | 505.8 | 24.78 | 104.0 | 101.7 | 0.7 s |
-| 35 W | 614.4 | 31.83 | 102.0 | 97.2 | 0.9 s |
-| 37 W | 620.2 | 15.13 | 98.0 | 92.6 | 1.0 s |
-| 40 W | 572.4 | 26.36 | 105.0 | 103.1 | 1.0 s |
-| 45 W | 807.5 | 27.27 | 106.0 | 102.3 | 2.2 s |
-| 50 W | 774.9 | 30.15 | 105.0 | 102.8 | 2.6 s |
-
-**CPU MHz matters too.** Decode runs part of its work on the CPU (offloaded experts, routing),
-so a CPU frequency drop under sustained chassis load slows decode independently of the GPU cap —
-it can masquerade as a GPU watt/thermal effect. The cap daemon used for these numbers pins a
-CPU floor (`--cpu-floor-mhz 3000` in the unlock repo's drop-in), and spot checks after the sweep
-showed active policies at 3.7–4.1 GHz with no floor-drop; but per-run CPU MHz was **not** logged
-for the rows above (continuous 5 s freq logging only started at the sweep's end), so a MHz
-contribution to the ≥35 W decode plateau cannot be excluded from this table alone. Prefill's
-non-monotonic 35→40→45 W path (614→572→808) already shows session-drift dominates single-run
-attribution at the ±10–30% level. After the sweep, restore the production cap with
-`set-cap 40` from the unlock repo.
-
-**What "pause residual" means, and why it matters.** Each run's wall-clock time is compared
-against the sum of the engine's own timed segments (load + prefill + decode). Time the engine
-cannot account for lands in the residual — and that is exactly where a *governor pause* would
-appear: when the SMC thermal governor decides the die is too hot, it can halt compute entirely
-for seconds at a time until temperatures recover (stop-and-go progress, visible externally as
-multi-second stalls). Earlier llama.cpp/Vulkan sessions on this chassis at a 50 W cap measured
-pauses of tens of seconds inside long prefills. Here the residual is 0.7–2.2 s on 187–437 s
-runs at *every* cap, 20 W through 45 W: **no governor pauses at all**. The 105–106 °C peaks at
-40 W+ are absorbed as smooth clock trim inside the averaged tok/s rates — the SMC slows the
-clocks instead of stopping work. Equilibrium temperature (mean of the last 60 s) rises only
-~0.4–0.5 °C/W from 20–30 W, then plateaus at the ~103 °C SMC ceiling from 40 W up, which is
-also where decode saturates (~26–32 tok/s): past ~35 W you are buying prefill clocks, not
-decode, and paying for it in junction temperature. (Prefill's non-monotonic 35→40→45 W path
-614→572→808 reflects session cache drift, not cap physics — see the scaling notes above.)
+The 2K-131K scaling tables, the 131K completion and the 20-50 W watt sweep previously shown here
+were measured on the broken build described above and have been removed; they will return once
+re-measured on the fixed build.
 
 ---
 
