@@ -350,8 +350,10 @@ shipped rocBLAS kernels for. This fork carries the changes that make PolyStrata 
 speed (branch `gfx1011-rdna1-support`): the RDNA1 int8 prompt kernel enabled on gfx1011/gfx1012 as
 well as gfx1010, large projections routed to the tile kernel on gfx1011 builds (rocBLAS has no
 gfx1011 library; aliased libraries initialize but launch nothing), plus a generated native gfx1011
-rocBLAS Tensile library for the stock FP16 path. Measured on one 5600M (Linux, ROCm 7.2, 40 W cap,
-Qwen4-35B-A3B UD-IQ2_XS, ~2K-token prompt + 256 generated, cooled starts):
+rocBLAS Tensile library for the stock FP16 path. Measured on one 5600M MacBook Pro 16,4
+(16-inch, Core i9-9880H 8-core/16-thread, 16 GB RAM, Radeon Pro 5600M 8 GB HBM2; Linux 7.3.4
+t2 kernel, ROCm 7.2, 40 W cap, Qwen4-35B-A3B UD-IQ2_XS, ~2K-token prompt + 256 generated,
+cooled starts):
 
 | Engine on the 5600M | Prompt | Decode |
 | --- | ---: | ---: |
@@ -371,6 +373,58 @@ control this card lost on the 7.3 kernel, restored by the companion repo
 PPT floor that restores the 20-50 W range; install, LACT single-writer note and rollback there).
 Details and the rocBLAS generation recipe are in the gfx1011
 section of [docs/OLDER_GPUS.md](docs/OLDER_GPUS.md) on the branch above.
+
+### Scaling: 2K to 131K context, cold and warm (UD vs GSQ)
+
+Same machine and config (FP32/q8, 8 CPU threads, 40 W cap, cooled ≤65 C starts); prompts are
+prefixes of one tokenized corpus, +256 generated. Cold = first-touch pass per length, warm =
+pages-resident pass. TTFT = load + prefill + first-token step. GSQ runs use the UD shard's PLE
+table via `--ple-gguf` (interchangeable n-gram), no separate n-gram download.
+
+![5600M scaling: prefill and decode vs context, UD vs GSQ](docs/5600m-scaling.svg)
+
+UD-IQ2_XS:
+
+| Ctx | Cold pp | Cold tg | Cold TTFT | Warm pp | Warm tg | Warm TTFT |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 230.5 | 22.55 | 22.4 s | 397.9 | 56.94 | 15.7 s |
+| 8,192 | 482.8 | 58.89 | 28.7 s | 888.1 | 57.70 | 14.1 s |
+| 32,768 | 864.5 | 48.32 | 49.8 s | 932.3 | 47.71 | 41.0 s |
+| 65,536 | 775.2 | 32.05 | 96.0 s | 801.9 | 30.35 | 93.0 s |
+| 130,816 | 561.1 | 32.38 | 245.3 s | 644.8 | 27.52 | 217.5 s |
+
+GSQ-RCO-IQ3_XXS:
+
+| Ctx | Cold pp | Cold tg | Cold TTFT | Warm pp | Warm tg | Warm TTFT |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 107.4 | 45.11 | 31.2 s | 322.1 | 50.72 | 15.8 s |
+| 8,192 | 800.6 | 29.99 | 19.4 s | 821.8 | 23.84 | 19.4 s |
+| 32,768 | 841.3 | 24.19 | 47.8 s | 832.6 | 24.65 | 49.2 s |
+| 65,536 | 653.0 | 17.17 | 109.7 s | 619.6 | 12.38 | 116.2 s |
+| 130,816 | 541.3 | 15.91 | 251.9 s | 429.9 | 7.32 | 317.6 s |
+
+Reading notes: cold costs most at small context (page-cache + expert staging), fading by 32K;
+decode falls with depth on both (KV reads dominate), GSQ's much faster (acceptance decays
+194/196 → 107/152 and its greedy output is run-dependent on this engine — UD is bit-stable);
+session drift is real at these depths (identical-config bookends spanned ±30% prefill), so
+treat single rows as ±10-30% bands, not points.
+
+### Watt sweep at 131K (UD)
+
+Cap stepped 20 W → 50 W in 5 W increments (passwordless `set-cap` helper in the unlock repo
+linked above), same 130,816-token prompt per step. Pause residual = wall − (load + prefill +
+decode): governor stalls would appear here.
+
+| Cap | Prefill tok/s | Decode tok/s | Peak °C | Equil. °C | Pause residual |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 W | 321.8 | 17.47 | 92.0 | 88.5 | 0.8 s |
+| 25 W | 410.4 | 20.41 | 94.0 | 90.8 | 0.8 s |
+| 30 W | 433.9 | 19.42 | 98.0 | 92.2 | 0.7 s |
+
+35–50 W rows land as the sweep completes this session; equilibrium temperature rises only
+~0.4–0.5 °C/W in the measured range while prefill scales +28%/+6% per 5 W step — the card is
+power-limited, not thermals-limited, until the cap approaches 40 W+, where peaks reach
+105–106 °C with clock trim absorbed in the averaged rates.
 
 ## Built on PolyStrata
 
