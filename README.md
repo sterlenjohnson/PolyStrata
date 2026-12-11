@@ -364,7 +364,12 @@ on the same machine and model. Caveats: decode includes the model's embedded MTP
 repetitive wikitext prompt acceptance runs high; with drafting off PolyStrata measured 36.8 tok/s
 decode at 8K context, still ahead of llama.cpp here); PolyStrata output quality has not yet been
 perplexity-gated against llama.cpp (continuations were coherent in testing); sustained HIP load
-runs the junction at 101-105 C. Details and the rocBLAS generation recipe are in the gfx1011
+runs the junction at 101-105 C. All numbers are at a fixed 40 W dGPU cap — the watt-level cap
+control this card lost on the 7.3 kernel, restored by the companion repo
+[5600m-power-unlock-linux](https://github.com/sterlenjohnson/5600m-power-unlock-linux)
+(blacklist the upstream macsmc drivers so `t2smc` binds the SMC again, plus a patched amdgpu
+PPT floor that restores the 20-50 W range; install, LACT single-writer note and rollback there).
+Details and the rocBLAS generation recipe are in the gfx1011
 section of [docs/OLDER_GPUS.md](docs/OLDER_GPUS.md) on the branch above.
 
 ## Built on PolyStrata
