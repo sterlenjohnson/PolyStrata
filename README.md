@@ -10,8 +10,8 @@
 >   — first full-131k completion on this card (llama.cpp q8 KV died at ~29.7k)
 > - UD vs GSQ-IQ3_XXS scaling 2K→131K (cold/warm, TTFT + chart):
 >   [details below](#scaling-2k-to-131k-context-cold-and-warm-ud-vs-gsq)
-> - Watt sweep @131K: 20–45 W done (equilibrium +~0.4 °C/W to 30 W, then plateau ~103 °C;
->   no governor pauses at any cap); 50 W landing
+> - Watt sweep @131K: 20–50 W complete (decode saturates ~26–32 tok/s ≥35 W, equilibrium
+>   plateau ~103 °C, no governor pauses ≤2.6 s residual at any cap)
 > - Upstream PR: [simplexai-labs/PolyStrata#638](https://github.com/simplexai-labs/PolyStrata/pull/638)
 > · 40 W cap unlock (t2/Fedora): [5600m-power-unlock-linux](https://github.com/sterlenjohnson/5600m-power-unlock-linux)
 
@@ -442,8 +442,18 @@ decode): governor stalls would appear here.
 | 35 W | 614.4 | 31.83 | 102.0 | 97.2 | 0.9 s |
 | 40 W | 572.4 | 26.36 | 105.0 | 103.1 | 1.0 s |
 | 45 W | 807.5 | 27.27 | 106.0 | 102.3 | 2.2 s |
+| 50 W | 774.9 | 30.15 | 105.0 | 102.8 | 2.6 s |
 
-(50 W row lands when that run completes — minutes after this writing.)
+**CPU MHz matters too.** Decode runs part of its work on the CPU (offloaded experts, routing),
+so a CPU frequency drop under sustained chassis load slows decode independently of the GPU cap —
+it can masquerade as a GPU watt/thermal effect. The cap daemon used for these numbers pins a
+CPU floor (`--cpu-floor-mhz 3000` in the unlock repo's drop-in), and spot checks after the sweep
+showed active policies at 3.7–4.1 GHz with no floor-drop; but per-run CPU MHz was **not** logged
+for the rows above (continuous 5 s freq logging only started at the sweep's end), so a MHz
+contribution to the ≥35 W decode plateau cannot be excluded from this table alone. Prefill's
+non-monotonic 35→40→45 W path (614→572→808) already shows session-drift dominates single-run
+attribution at the ±10–30% level. After the sweep, restore the production cap with
+`set-cap 40` from the unlock repo.
 
 **What "pause residual" means, and why it matters.** Each run's wall-clock time is compared
 against the sum of the engine's own timed segments (load + prefill + decode). Time the engine
