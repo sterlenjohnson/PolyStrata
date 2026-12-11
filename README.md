@@ -1,3 +1,21 @@
+> **This fork — Radeon Pro 5600M (`gfx1011`) support, measured.** The 5600M (Navi 12) in the
+> MacBook Pro 16,4 has no upstream rocBLAS library; this fork carries the RDNA1 int8-gate and
+> projection patches plus a generated native gfx1011 rocBLAS library that make PolyStrata run
+> on it at full speed.
+>
+> **Highlights** (5600M, 40 W cap unless noted; details and tables further down):
+> - ~2K prompt: **1,008 tok/s prefill / 57 tok/s decode** vs best llama.cpp Vulkan config
+>   356–395 / 30.4–31.5 on the same machine and model (~2.5–2.9× prefill, ~1.9× decode)
+> - **131,072 context completes**: 613.6 tok/s prefill over 130,816 tokens, 26.29 tok/s decode
+>   — first full-131k completion on this card (llama.cpp q8 KV died at ~29.7k)
+> - UD vs GSQ-IQ3_XXS scaling 2K→131K (cold/warm, TTFT + chart):
+>   [details below](#scaling-2k-to-131k-context-cold-and-warm-ud-vs-gsq)
+> - Watt sweep @131K: 20–30 W done (equilibrium +~0.4 °C/W, no governor pauses); 35–50 W landing
+> - Upstream PR: [simplexai-labs/PolyStrata#638](https://github.com/simplexai-labs/PolyStrata/pull/638)
+> · 40 W cap unlock (t2/Fedora): [5600m-power-unlock-linux](https://github.com/sterlenjohnson/5600m-power-unlock-linux)
+
+---
+
 <h1 align="center">PolyStrata</h1>
 
 **English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md)
