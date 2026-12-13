@@ -1821,6 +1821,7 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
 
 void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal, bool upload_gpu) {
     if (!has_ple_ || !runs(ple_layer_) || n <= 0) return;
+    ple_finish_deferred();
     if (ple_inflight_) {
         ck(cudaEventSynchronize((cudaEvent_t) ev_ple_), "ple sync");
         ple_inflight_ = false;
@@ -1922,10 +1923,32 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         std::vector<uint32_t> asked((size_t) n * (size_t) ple_n_heads_);
         for (size_t i = 0; i < asked.size(); ++i) asked[i] = (uint32_t) ple_idx_[i];
         const strata::ngram::PleReader::Ticket tk = ple_reader_->issue(asked.data(), asked.size(), h_ple_raw_);
+        static const bool defer = [] { const char* v = std::getenv("STRATA_PLE_DEFER"); return v && v[0] == '1'; }();
+        if (defer && ple_layer_ > 0 && n < kStageRows && upload_gpu && !async_stream && !direct_dst && !recording_) {
+            ple_defer_tk_ = tk;
+            ple_defer_n_ = n;
+            ple_defer_pending_ = true;
+            ple_inflight_ = false;
+            ple_wait_needed_ = false;
+            return;   // prefetch_layer(ple_layer_), ple() or the next prepare_ple() collects, dequantizes and uploads
+        }
         std::string err;
         if (!ple_reader_->collect(tk, err))
             throw std::runtime_error("qwen4: the direct PLE table read failed: " + err);
     }
+    ple_finish(n, emb_dst, async_stream, upload_gpu, direct_dst);
+}
+
+void Qwen4::ple_finish_deferred() {
+    if (!ple_defer_pending_) return;
+    ple_defer_pending_ = false;
+    std::string err;
+    if (!ple_reader_->collect(ple_defer_tk_, err))
+        throw std::runtime_error("qwen4: the direct PLE table read failed: " + err);
+    ple_finish(ple_defer_n_, h_ple_emb_, false, true, nullptr);
+}
+
+void Qwen4::ple_finish(int n, float* emb_dst, bool async_stream, bool upload_gpu, float* direct_dst) {
     auto dequant_tok = [&](int t) {
         const int64_t* idx = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
         float* dst = emb_dst + (size_t) t * (size_t) ple_dim_;
@@ -2095,6 +2118,7 @@ void Qwen4::ple_ahead_reset() {
 
 void Qwen4::ple(Block& B, int n) {
     if (!recording_) {
+        ple_finish_deferred();
         if (ple_prepared_rows_ >= n) {
             if (ple_wait_needed_) {
                 ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_ple_, 0), "wait ple");
@@ -2847,6 +2871,7 @@ void Qwen4::start_kv_stage_dma(const CacheSlot& B, int buf, int64_t row0, int m,
 }
 
 void Qwen4::prefetch_layer(int il, int n) {
+    if (il == ple_layer_) ple_finish_deferred();
     const int ring = kv_ring();
     if (ring <= 0 || rows_of_ || recording_ || shared_ahead_) return;
     const Block& B = blocks_[(size_t) il];

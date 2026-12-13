@@ -378,6 +378,49 @@ __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
     }
 }
 
+// native_q5_k_mmvq_kernel<false>'s rows a warp each (STRATA_Q5K_WARP=K: K rows a warp, their loads together):
+// lane x makes the dots threads (y, x) of the 4-warp block make (block 2 y + x / 16 + 8 i, quarter 2 (x % 16)), sums
+// each y's in that thread's order, adds them y = 0..3 as the block's shared join does, then warp_sum - its bits,
+// without the shared memory and barrier a 1.4 KB row paid.
+template<int K>
+__launch_bounds__(WARPS * WARP)
+__global__ void q5k_warp_kernel(const Q5KBlock* __restrict__ w, const Q81Block* __restrict__ x,
+                                float* __restrict__ y, int n_in, int n_out) {
+    const int lane = int(threadIdx.x);
+    const int row0 = (int(blockIdx.x) * WARPS + int(threadIdx.y)) * K;
+    const int blocks_per_row = n_in / QK;
+    const int kqs = VDR * (lane % (QI / VDR));
+    float t[K][WARPS];
+#pragma unroll
+    for (int r = 0; r < K; ++r)
+#pragma unroll
+        for (int v = 0; v < WARPS; ++v) t[r][v] = 0.0f;
+    for (int base = 0; base < blocks_per_row; base += VDR * WARPS * WARP / QI) {
+#pragma unroll
+        for (int r = 0; r < K; ++r) {
+            const int row = min(row0 + r, n_out - 1);
+#pragma unroll
+            for (int v = 0; v < WARPS; ++v) {
+                const int kbx = base + (WARP * v + lane) / (QI / VDR);
+                t[r][v] += q5_q8_dot(w + std::size_t(row) * blocks_per_row + kbx, x + kbx * (QK / Q8K), kqs);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < K; ++r) {
+        float s = t[r][0];
+#pragma unroll
+        for (int v = 1; v < WARPS; ++v) s += t[r][v];
+        s = warp_sum(s);
+        if (lane == 0 && row0 + r < n_out) y[row0 + r] = s;
+    }
+}
+
+int q5k_warp_k() {
+    static const int k = [] { const char* v = std::getenv("STRATA_Q5K_WARP"); return v ? std::atoi(v) : 0; }();
+    return k;
+}
+
 // Exact pinned vec_dot_q2_0_q8_1: each thread handles one 32-element chunk.
 // The weight block is only 2-byte aligned, so qs is intentionally loaded as
 // int16_t, unlike the naturally 4-byte aligned activation codes.
@@ -1073,6 +1116,52 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
         tmp[i] = warp_sum(tmp[i]);
         if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
     }
+}
+
+// native_small_mmvq_kernel's rows (SmallK or not) a warp each, K rows a warp (STRATA_SMALL_WARP=K): lane x makes
+// the dots threads (v, x) of the 4-warp block make (block (32 v + x) / (Qi / 2) + i * BLOCKS_PER_ITER), each v's in
+// that thread's order, adds them v = 0..3 as the shared join does, then warp_sum: the same bits, no shared memory or
+// barrier, and no idle half-block for 512-value rows.
+template<typename Weight, int Qi, int K>
+__launch_bounds__(WARPS * WARP)
+__global__ void small_warp_kernel(const Weight* __restrict__ w, const Q81Block* __restrict__ x,
+                                  float* __restrict__ y, int n_in, int n_out) {
+    constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / Qi;
+    const int lane = int(threadIdx.x);
+    const int row0 = (int(blockIdx.x) * WARPS + int(threadIdx.y)) * K;
+    const int blocks_per_row = n_in / 32;
+    const int kqs = 2 * (lane % (Qi / 2));
+    float t[K][WARPS];
+#pragma unroll
+    for (int r = 0; r < K; ++r)
+#pragma unroll
+        for (int v = 0; v < WARPS; ++v) t[r][v] = 0.0f;
+    for (int base = 0; base < blocks_per_row; base += BLOCKS_PER_ITER) {
+#pragma unroll
+        for (int v = 0; v < WARPS; ++v) {
+            const int kbx = base + (WARP * v + lane) / (Qi / 2);
+            if (kbx < blocks_per_row) {
+#pragma unroll
+                for (int r = 0; r < K; ++r) {
+                    const int row = min(row0 + r, n_out - 1);
+                    t[r][v] += small_q8_dot(w + std::size_t(row) * blocks_per_row + kbx, x + kbx, kqs);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < K; ++r) {
+        float s = t[r][0];
+#pragma unroll
+        for (int v = 1; v < WARPS; ++v) s += t[r][v];
+        s = warp_sum(s);
+        if (lane == 0 && row0 + r < n_out) y[row0 + r] = s;
+    }
+}
+
+int small_warp_k() {
+    static const int k = [] { const char* v = std::getenv("STRATA_SMALL_WARP"); return v ? std::atoi(v) : 0; }();
+    return k;
 }
 
 // native_small_mmvq_kernel<Weight, Qi, false> of up to 8 matrices of one width, each on an input of its own, in one
@@ -2963,6 +3052,16 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
+    if (const int k = small_warp_k(); k > 0 && n_in / 32 < 2 * WARPS * WARP / Qi) {   // the SmallK rows only (the
+        // full-width ones measured slower a warp each on gfx1011)
+        const unsigned rows_blk = unsigned(WARPS * k);
+        const unsigned blocks = unsigned((std::size_t(n_out) + rows_blk - 1) / rows_blk);
+        if (k == 1) small_warp_kernel<Weight, Qi, 1><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+        else if (k == 2) small_warp_kernel<Weight, Qi, 2><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+        else small_warp_kernel<Weight, Qi, 4><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+        launch_check();
+        return;
+    }
     if (n_in / 32 < 2 * WARPS * WARP / Qi) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_small_mmvq_kernel<Weight, Qi, true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
@@ -3734,6 +3833,15 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
+    if (const int k = q5k_warp_k(); k > 0 && (n_in / QK) % (VDR * WARPS * WARP / QI) == 0) {
+        const unsigned rows_blk = unsigned(WARPS * k);
+        const unsigned blocks = unsigned((std::size_t(n_out) + rows_blk - 1) / rows_blk);
+        if (k == 1) q5k_warp_kernel<1><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+        else if (k == 2) q5k_warp_kernel<2><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+        else q5k_warp_kernel<4><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+        launch_check();
+        return;
+    }
     if (n_in / QK < VDR * WARPS * WARP / QI) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_q5_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);

@@ -2000,11 +2000,203 @@ __device__ __forceinline__ void gr_up_quant_tail(float* __restrict__ mixed, QB* 
     }
 }
 
-template <int MAX_T, bool QUANT>
+// v2 decode GR up (rows == 1, hc == 4, hc_lr == 256, Q6_K): one block owns one 32-column Q8_1 group, so the
+// mixed row is quantized in the block (no atomic counter, no fence); each wave takes CPW columns and issues all
+// 4 * CPW superblock loads (and its xn loads) before any reduction.  Same per-column arithmetic order as v1.
+template <int CPW>
+__global__ void __launch_bounds__(32 * (32 / CPW))
+q4_gr_up_q6k_v2_kernel(const Q6KB* __restrict__ w_up, const QB* __restrict__ lo_xq, const float* __restrict__ xn,
+                       float* __restrict__ mixed, QB* __restrict__ mixed_xq, int n_embd) {
+    pdl_trigger();
+    pdl_wait();
+    constexpr int HC = 4, WARPS = 32 / CPW;
+    __shared__ int s_u[64];
+    __shared__ float s_d8[8];
+    __shared__ float s_mix[32];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g0 = blockIdx.x * 32;
+    if (tid < 64) {
+        const QB* xb = lo_xq + (tid >> 3);
+        s_u[tid] = reinterpret_cast<const int*>(xb->qs)[tid & 7];
+        if ((tid & 7) == 0) s_d8[tid >> 3] = __low2float(xb->ds);
+    }
+    const int bq8_offset = 4 * (lane >> 4) + ((lane & 15) >> 3);
+    const int scale_offset = 8 * (lane >> 4) + ((lane & 15) >> 2);
+    const int vh_shift = 2 * ((lane & 15) >> 3);
+    const int q_lane = lane & 7;
+    const int qh_i = 8 * (lane >> 4) + q_lane;
+    const int dw0 = g0 + warp * CPW;
+    // xn[c * n_embd + d] for this wave's CPW * 4 (column, stream) pairs: lane j * 4 + c
+    float xv = 0.0f;
+    if (lane < CPW * HC) xv = xn[(size_t) (lane & 3) * n_embd + (size_t) (dw0 + (lane >> 2))];
+    int vl[CPW][HC], vh[CPW][HC], s0[CPW][HC], s1[CPW][HC];
+    float dw[CPW][HC];
+#pragma unroll
+    for (int j = 0; j < CPW; ++j)
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const Q6KB* wb = w_up + ((size_t) c * n_embd + (size_t) (dw0 + j));
+            vl[j][c] = load_int_b2(wb->ql, lane);
+            vh[j][c] = load_int_b2(wb->qh, qh_i) >> vh_shift;
+            s0[j][c] = wb->scales[scale_offset];
+            s1[j][c] = wb->scales[scale_offset + 4];
+            dw[j][c] = __half2float(wb->d);
+        }
+    __syncthreads();
+    const int b0 = bq8_offset, b1 = b0 + 2;
+    const int u0 = s_u[(b0 << 3) + q_lane], u1 = s_u[(b1 << 3) + q_lane];
+    const float d80 = s_d8[b0], d81 = s_d8[b1];
+    float g_mine = 0.0f;
+#pragma unroll
+    for (int j = 0; j < CPW; ++j)
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const int vi0 = sub32_u6x4((vl[j][c] & 0x0f0f0f0f) | ((vh[j][c] << 4) & 0x30303030));
+            const int vi1 = sub32_u6x4(((vl[j][c] >> 4) & 0x0f0f0f0f) | (vh[j][c] & 0x30303030));
+            const float p0 = d80 * float(STRATA_DP4A(vi0, u0, 0) * s0[j][c]);
+            const float sumf = fmaf(d81, float(STRATA_DP4A(vi1, u1, 0) * s1[j][c]), p0);
+            const float gt = warp_sum(0.0f + dw[j][c] * sumf);
+            if (lane == j * HC + c) g_mine = gt;
+        }
+    // lane j*4+c holds column j's stream-c gate; mix in stream order 0..3 like v1 (fmaf chain from 0)
+    if (lane < CPW * HC) {
+        const int j = lane >> 2;
+        float m = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const float g = __shfl(g_mine, j * HC + c, 32);
+            const float x = __shfl(xv, j * HC + c, 32);
+            m = fmaf(x, q4_sigmoid(g), m);
+        }
+        if ((lane & 3) == 0) {
+            const float y = m * (1.0f / float(HC));
+            mixed[dw0 + j] = y;
+            s_mix[warp * CPW + j] = y;
+        }
+    } else {
+        // shuffles above are executed by every lane in v1 order; keep the wave converged
+#pragma unroll
+        for (int c = 0; c < HC; ++c) { (void) __shfl(g_mine, c, 32); (void) __shfl(xv, c, 32); }
+    }
+    __syncthreads();
+    if (warp == 0) q8_put(mixed_xq, g0 + lane, s_mix[lane]);
+}
+
+// N sums of a wave at once, with warp_sum's tree (xor 16, 8, 4, 2, 1; each level x[l] + x[l^o], exact under
+// commutation): level s halves the live values, the lane's bit (16 >> s) choosing which half it keeps.  Value i ends on
+// lanes i * (32 / N) .. +(32 / N - 1), bitwise equal to warp_sum(v[i]).  31 shuffles for N = 32 instead of 160.
+template <int N>
+__device__ __forceinline__ float warp_sum_n(float (&v)[N], int lane) {
+    static_assert(N >= 1 && N <= 32 && (N & (N - 1)) == 0, "N");
+#pragma unroll
+    for (int s = 0; (N >> s) > 1; ++s) {
+        const int h = N >> (s + 1), o = 16 >> s;
+        const bool hi = (lane & o) != 0;
+#pragma unroll
+        for (int i = 0; i < h; ++i) {
+            const float send = hi ? v[i] : v[i + h];
+            const float keep = hi ? v[i + h] : v[i];
+            v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o, 32);
+        }
+    }
+    float r = v[0];
+#pragma unroll
+    for (int o = 16 / N; o > 0; o >>= 1) r += __shfl_xor_sync(0xffffffffu, r, o, 32);
+    return r;
+}
+
+// v3: v2 for any rows <= MT, the CPW * 4 * MT gate sums of a wave reduced together (warp_sum_n).  Value index
+// i = (t * CPW + j) * 4 + c.  Per row the arithmetic is v1's: one superblock (hc_lr == 256), 0 + dw * sumf, warp_sum's
+// tree, the stream mix as an fmaf chain from 0 in stream order, then q8_put per row.
+template <int CPW, int MT>
+__global__ void __launch_bounds__(32 * (32 / CPW))
+q4_gr_up_q6k_v3_kernel(const Q6KB* __restrict__ w_up, const QB* __restrict__ lo_xq, const float* __restrict__ xn,
+                       float* __restrict__ mixed, QB* __restrict__ mixed_xq, int n_embd, int rows) {
+    constexpr int HC = 4, N = CPW * HC * MT;
+    static_assert(N <= 32, "lanes");
+    pdl_trigger();
+    pdl_wait();
+    __shared__ int s_u[MT][64];
+    __shared__ float s_d8[MT][8];
+    __shared__ float s_mix[MT][32];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g0 = blockIdx.x * 32;
+    if (tid < 64 * rows) {
+        const int t = tid >> 6, r = tid & 63;
+        const QB* xb = lo_xq + (size_t) t * 8 + (r >> 3);
+        s_u[t][r] = reinterpret_cast<const int*>(xb->qs)[r & 7];
+        if ((r & 7) == 0) s_d8[t][r >> 3] = __low2float(xb->ds);
+    }
+    const int bq8_offset = 4 * (lane >> 4) + ((lane & 15) >> 3);
+    const int scale_offset = 8 * (lane >> 4) + ((lane & 15) >> 2);
+    const int vh_shift = 2 * ((lane & 15) >> 3);
+    const int q_lane = lane & 7;
+    const int qh_i = 8 * (lane >> 4) + q_lane;
+    const int dw0 = g0 + warp * CPW;
+    const int lt = lane / (CPW * HC), lj = (lane >> 2) % CPW, lc = lane & 3;
+    float xv = 0.0f;
+    if (lane < N && lt < rows) xv = xn[((size_t) lt * HC + lc) * n_embd + (size_t) (dw0 + lj)];
+    int vl[CPW][HC], vh[CPW][HC], s0[CPW][HC], s1[CPW][HC];
+    float dw[CPW][HC];
+#pragma unroll
+    for (int j = 0; j < CPW; ++j)
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const Q6KB* wb = w_up + ((size_t) c * n_embd + (size_t) (dw0 + j));
+            vl[j][c] = load_int_b2(wb->ql, lane);
+            vh[j][c] = load_int_b2(wb->qh, qh_i) >> vh_shift;
+            s0[j][c] = wb->scales[scale_offset];
+            s1[j][c] = wb->scales[scale_offset + 4];
+            dw[j][c] = __half2float(wb->d);
+        }
+    __syncthreads();
+    const int b0 = bq8_offset, b1 = b0 + 2;
+    float part[N];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+        const bool live = t < rows;
+        const int u0 = live ? s_u[t][(b0 << 3) + q_lane] : 0, u1 = live ? s_u[t][(b1 << 3) + q_lane] : 0;
+        const float d80 = live ? s_d8[t][b0] : 0.0f, d81 = live ? s_d8[t][b1] : 0.0f;
+#pragma unroll
+        for (int j = 0; j < CPW; ++j)
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                const int vi0 = sub32_u6x4((vl[j][c] & 0x0f0f0f0f) | ((vh[j][c] << 4) & 0x30303030));
+                const int vi1 = sub32_u6x4(((vl[j][c] >> 4) & 0x0f0f0f0f) | (vh[j][c] & 0x30303030));
+                const float p0 = d80 * float(STRATA_DP4A(vi0, u0, 0) * s0[j][c]);
+                const float sumf = fmaf(d81, float(STRATA_DP4A(vi1, u1, 0) * s1[j][c]), p0);
+                part[(t * CPW + j) * HC + c] = 0.0f + dw[j][c] * sumf;
+            }
+    }
+    float g_all = 0.0f;   // value i on lane i (SP = 1 below): one warp_sum a value (a joint reduction measured slower here)
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        const float gt = warp_sum(part[i]);
+        if (lane == i) g_all = gt;
+    }
+    float m = 0.0f;
+    const int base = (lane % N) & ~3;
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const float g = __shfl(g_all, base + c, 32);
+        const float x = __shfl(xv, base + c, 32);
+        m = fmaf(x, q4_sigmoid(g), m);
+    }
+    if (lane < N && lt < rows && lc == 0) {
+        const float y = m * (1.0f / float(HC));
+        mixed[(size_t) lt * n_embd + dw0 + lj] = y;
+        s_mix[lt][warp * CPW + lj] = y;
+    }
+    __syncthreads();
+    if (warp < rows) q8_put(mixed_xq + (size_t) warp * (n_embd >> 5), g0 + lane, s_mix[warp][lane]);
+}
+
+template <int MAX_T, bool QUANT, int HC = 0>
 __global__ void __launch_bounds__(128)
 q4_gr_up_q6k_kernel(const Q6KB* __restrict__ w_up, const QB* lo_xq,
                     const float* xn, float* mixed, QB* mixed_xq,
-                    unsigned* q8_cnt, int n_embd, int hc, int hc_lr, int rows) {
+                    unsigned* q8_cnt, int n_embd, int hc_rt, int hc_lr, int rows) {
+    const int hc = HC > 0 ? HC : hc_rt;
     pdl_trigger();
     pdl_wait();
     __shared__ int s_u[MAX_T][16 * 8];
@@ -2038,7 +2230,8 @@ q4_gr_up_q6k_kernel(const Q6KB* __restrict__ w_up, const QB* lo_xq,
     const int qh_i = 8 * (lane >> 4) + q_lane;
 
     float mix_lane = 0.0f;
-    for (int c = 0; c < hc; ++c) {
+#pragma unroll
+    for (int c = 0; c < (HC > 0 ? HC : hc); ++c) {
         const size_t wrow = (size_t) c * n_embd + (size_t) d;
         float acc[MAX_T];
 #pragma unroll
@@ -3283,7 +3476,35 @@ void launch_gr_down_bf16(const void* w, const float* xn_f32, float* lo, void* lo
 template <int MAX_T>
 void launch_gr_up_q6k(const void* w_up, const void* lo_xq, const float* xn, float* mixed, void* mixed_xq,
                       unsigned* q8_cnt, int blocks, int n_embd, int hc, int hc_lr, int rows, void* stream) {
-    if (mixed_xq)
+    static const bool unroll = [] { const char* v = std::getenv("STRATA_GR_UP_HC4"); return !(v && v[0] == '0'); }();
+    static const int v2 = [] { const char* v = std::getenv("STRATA_GR_UP_V"); return v ? std::atoi(v) : 0; }();
+    static const int v3 = [] { const char* v = std::getenv("STRATA_GR_UP_MT"); return v ? std::atoi(v) : 0; }();
+    static const int v3c = [] { const char* v = std::getenv("STRATA_GR_UP_MTC"); return v ? std::atoi(v) : 2; }();
+    if (v3 > 0 && (rows > 1 || v3 == 2) && rows <= 4 && rows <= MAX_T && mixed_xq && hc == 4 && hc_lr == 256 && n_embd % 32 == 0) {
+#define GRUP3(C, T) launch_pdl(q4_gr_up_q6k_v3_kernel<C, T>, dim3(n_embd / 32), dim3(32 * (32 / C)), 0, cs(stream), \
+                               (const Q6KB*) w_up, (const QB*) lo_xq, xn, mixed, (QB*) mixed_xq, n_embd, rows)
+        if (rows == 1) { if (v3c == 8) GRUP3(8, 1); else if (v3c == 4) GRUP3(4, 1); else if (v3c == 1) GRUP3(1, 1); else GRUP3(2, 1); }
+        else if (rows <= 2) { if (v3c == 4) GRUP3(4, 2); else if (v3c == 1) GRUP3(1, 2); else GRUP3(2, 2); }
+        else if (rows <= 4) { if (v3c == 1) GRUP3(1, 4); else GRUP3(2, 4); }
+        else GRUP3(1, 8);
+#undef GRUP3
+        return;
+    }
+    if (v2 > 0 && MAX_T == 1 && rows == 1 && mixed_xq && hc == 4 && hc_lr == 256 && n_embd % 32 == 0) {
+        if (v2 == 1) launch_pdl(q4_gr_up_q6k_v2_kernel<1>, dim3(n_embd / 32), dim3(1024), 0, cs(stream),
+                                (const Q6KB*) w_up, (const QB*) lo_xq, xn, mixed, (QB*) mixed_xq, n_embd);
+        else if (v2 == 2) launch_pdl(q4_gr_up_q6k_v2_kernel<2>, dim3(n_embd / 32), dim3(512), 0, cs(stream),
+                                (const Q6KB*) w_up, (const QB*) lo_xq, xn, mixed, (QB*) mixed_xq, n_embd);
+        else if (v2 == 4) launch_pdl(q4_gr_up_q6k_v2_kernel<4>, dim3(n_embd / 32), dim3(256), 0, cs(stream),
+                                (const Q6KB*) w_up, (const QB*) lo_xq, xn, mixed, (QB*) mixed_xq, n_embd);
+        else launch_pdl(q4_gr_up_q6k_v2_kernel<8>, dim3(n_embd / 32), dim3(128), 0, cs(stream),
+                        (const Q6KB*) w_up, (const QB*) lo_xq, xn, mixed, (QB*) mixed_xq, n_embd);
+        return;
+    }
+    if (mixed_xq && hc == 4 && unroll)
+        launch_pdl(q4_gr_up_q6k_kernel<MAX_T, true, 4>, dim3(blocks), dim3(128), 0, cs(stream),
+                   (const Q6KB*) w_up, (const QB*) lo_xq, xn, mixed, (QB*) mixed_xq, q8_cnt, n_embd, hc, hc_lr, rows);
+    else if (mixed_xq)
         launch_pdl(q4_gr_up_q6k_kernel<MAX_T, true>, dim3(blocks), dim3(128), 0, cs(stream),
                    (const Q6KB*) w_up, (const QB*) lo_xq, xn, mixed, (QB*) mixed_xq, q8_cnt, n_embd, hc, hc_lr, rows);
     else

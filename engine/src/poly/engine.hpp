@@ -1898,6 +1898,8 @@ protected:
     uint8_t* pool_at(size_t v) const;
     size_t pool_slot_of(int il, const uint8_t* p) const;
     std::vector<uint8_t> pool_pin_;     ///< per slot: an upload to the card copies it (follow_loop())
+    void head_timer_mark(int k);   ///< STRATA_HEAD_TIME=1 debug timing of the decode output head
+    void router_sync();   ///< the host's wait for a layer's routing (STRATA_ROUTER_SPIN=1: poll, not block)
     const uint8_t* pool_has(int il, int e) const;
     std::vector<int32_t> pool_of_;      ///< per (layer, expert): its slot, or -1
     std::vector<int64_t> pool_who_;     ///< per slot: layer * n_expert + expert, or -1

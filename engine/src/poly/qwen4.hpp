@@ -439,6 +439,13 @@ private:
     void* ple_stream_ = nullptr;
     void* ev_ple_ = nullptr;
     int ple_prepared_rows_ = 0;
+    // STRATA_PLE_DEFER=1 (opt-in): a decode step's direct PLE reads are issued in prepare_ple() and collected in
+    // prefetch_layer(ple_layer_), so the SSD reads overlap the layers before it instead of blocking the step's start
+    bool ple_defer_pending_ = false;
+    int ple_defer_n_ = 0;
+    strata::ngram::PleReader::Ticket ple_defer_tk_{};
+    void ple_finish(int n, float* emb_dst, bool async_stream, bool upload_gpu, float* direct_dst);
+    void ple_finish_deferred();
     bool ple_inflight_ = false;
     bool ple_wait_needed_ = false;
     bool gr_deferred_write_ = false;

@@ -5985,7 +5985,7 @@ __global__ void __launch_bounds__(128) mmvq_slots_iq3_kernel(S slots, size_t row
 }
 #endif
 
-#if !defined(__HIPCC__)
+#if 1   // HIP too (gfx1011 trial, STRATA_IQ_SLOT_LANES=1)
 // mmvq_slots_kernel for MmvqSlots::lanes / MmvqIds::lanes (Inkling 2's cached experts, CUDA) in the formats whose
 // codebook stage_iq_grid puts in shared memory (IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M).  mmvq_slots_kernel reads the
 // codebook from global memory and gives a block 4 rows; here a block of 4 warps stages it once and each warp takes
@@ -6438,6 +6438,75 @@ __global__ void __launch_bounds__(128) mmvq_ids_grouped_kernel(MmvqIds ids, cons
 }
 #endif
 
+// Slot rows whose calls fit half a warp (C = n_in / qk * ipb <= 16, e.g. an expert's 512-value IQ2_S down row: 16
+// calls): mmvq_slots_kernel leaves lanes C..31 idle.  Here each half-warp takes K rows of its own, lane l of a half
+// making the calls l, l + 16, ... of a row and summing over offsets 8..1 - what warp_sum gives lane 0 when lanes
+// 16..31 hold 0 (x + 0 == x), so a row's bits are mmvq_slots_kernel's.  STRATA_SLOTS_HALF=K (1, 2, 4) on HIP.
+template<int TY, int K, typename S>
+__global__ void __launch_bounds__(128) mmvq_slots_half_kernel(S slots, size_t row_bytes, int n_in, int n_out) {
+    using F = Fmt<TY>;
+    const int lane = threadIdx.x, half = lane >> 4, l = lane & 15;
+    const int row0 = ((blockIdx.x * 4 + threadIdx.y) * 2 + half) * K;
+    const SlotPtrs at = slot_ptrs(slots, int(blockIdx.y));
+    const int C = (n_in / F::qk) * F::ipb;
+    const block_q8_1* x = (const block_q8_1*) at.x;
+    float acc[K];
+#pragma unroll
+    for (int q = 0; q < K; ++q) {
+        const int row = row0 + q;
+        const uint8_t* wr = (const uint8_t*) at.w + (size_t) (row < n_out ? row : 0) * row_bytes;
+        float v = 0.0f;
+        for (int k = l; k < C; k += 16) {
+            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            v += F::dot(wr, x + kbx * (F::qk / 32), kbx, iqs);
+        }
+        acc[q] = v;
+    }
+#pragma unroll
+    for (int q = 0; q < K; ++q) {
+        float v = acc[q];
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (l == 0 && row0 + q < n_out) at.y[row0 + q] = v;
+    }
+}
+// The same for rows of more than 16 calls: a warp takes K rows (unrolled, their loads in flight together), each row
+// row_dot's lane-strided calls and warp_sum - mmvq_slots_kernel's bits.  STRATA_SLOTS_MULTI=K (2, 4) on HIP.
+template<int TY, int K, typename S>
+__global__ void __launch_bounds__(128) mmvq_slots_multi_kernel(S slots, size_t row_bytes, int n_in, int n_out) {
+    using F = Fmt<TY>;
+    const int lane = threadIdx.x;
+    const int row0 = (blockIdx.x * 4 + threadIdx.y) * K;
+    const SlotPtrs at = slot_ptrs(slots, int(blockIdx.y));
+    const int C = (n_in / F::qk) * F::ipb;
+    const block_q8_1* x = (const block_q8_1*) at.x;
+    float acc[K];
+#pragma unroll
+    for (int q = 0; q < K; ++q) acc[q] = 0.0f;
+    for (int k = lane; k < C; k += 32) {
+        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+#pragma unroll
+        for (int q = 0; q < K; ++q) {
+            const int row = row0 + q;
+            const uint8_t* wr = (const uint8_t*) at.w + (size_t) (row < n_out ? row : 0) * row_bytes;
+            acc[q] += F::dot(wr, x + kbx * (F::qk / 32), kbx, iqs);
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < K; ++q) {
+        const float v = warp_sum(acc[q]);
+        if (lane == 0 && row0 + q < n_out) at.y[row0 + q] = v;
+    }
+}
+int slots_multi_k() {
+    static const int k = [] { const char* v = std::getenv("STRATA_SLOTS_MULTI"); return v ? std::atoi(v) : 0; }();
+    return k;
+}
+int slots_half_k() {
+    static const int k = [] { const char* v = std::getenv("STRATA_SLOTS_HALF"); return v ? std::atoi(v) : 0; }();
+    return k;
+}
+
 template<typename S>
 void slots_of(int t, const S& slots, int count, int n_in, int n_out, void* stream) {
     const size_t rb = iq_row_bytes(t, n_in);
@@ -6471,9 +6540,14 @@ void slots_of(int t, const S& slots, int count, int n_in, int n_out, void* strea
         return;
     }
 #endif
-#if !defined(__HIPCC__)
+#if 1
+#if defined(__HIPCC__)
+    if ((t == 16 || t == 17 || t == 22 || t == 29 || t == 19) && !g_old_kernels && g_stage_grid && slot_lanes_on() &&
+        (n_in / 256) * 8 > 16) {
+#else
     if ((t == 16 || t == 17 || t == 22 || t == 29 || t == 19) && slots.lanes && !g_old_kernels && g_stage_grid &&
         slot_lanes_on()) {
+#endif
         const dim3 g8((unsigned) ((n_out + 4 * kLaneRows - 1) / (4 * kLaneRows)), (unsigned) count);
         const cudaStream_t s = (cudaStream_t) stream;
         switch (t) {
@@ -6487,6 +6561,36 @@ void slots_of(int t, const S& slots, int count, int n_in, int n_out, void* strea
         return;
     }
 #endif
+    if (const int hk = slots_half_k(); hk > 0 && (t == 16 || t == 17 || t == 18 || t == 21 || t == 22)) {
+        const int C = (n_in / 256) * 8;
+        if (n_in % 256 == 0 && C <= 16) {
+            const unsigned rows_blk = 8u * (unsigned) hk;
+            const dim3 gh((unsigned) ((n_out + rows_blk - 1) / rows_blk), (unsigned) count);
+            const cudaStream_t s = (cudaStream_t) stream;
+#define STRATA_HALF(T) \
+            if (t == T) { \
+                if (hk == 1) mmvq_slots_half_kernel<T, 1, S><<<gh, block, 0, s>>>(slots, rb, n_in, n_out); \
+                else if (hk == 2) mmvq_slots_half_kernel<T, 2, S><<<gh, block, 0, s>>>(slots, rb, n_in, n_out); \
+                else mmvq_slots_half_kernel<T, 4, S><<<gh, block, 0, s>>>(slots, rb, n_in, n_out); \
+                check("iq_mmvq_slots"); return; }
+            STRATA_HALF(16) STRATA_HALF(17) STRATA_HALF(18) STRATA_HALF(21) STRATA_HALF(22)
+#undef STRATA_HALF
+        }
+    }
+    if (const int mk = slots_multi_k(); mk > 0 && (t == 16 || t == 17 || t == 18 || t == 21 || t == 22) &&
+                                         n_in % 256 == 0 && (n_in / 256) * 8 > 16) {
+        const unsigned rows_blk = 4u * (unsigned) mk;
+        const dim3 gm((unsigned) ((n_out + rows_blk - 1) / rows_blk), (unsigned) count);
+        const cudaStream_t s = (cudaStream_t) stream;
+#define STRATA_MULTI(T) \
+        if (t == T) { \
+            if (mk == 2) mmvq_slots_multi_kernel<T, 2, S><<<gm, block, 0, s>>>(slots, rb, n_in, n_out); \
+            else if (mk == 4) mmvq_slots_multi_kernel<T, 4, S><<<gm, block, 0, s>>>(slots, rb, n_in, n_out); \
+            else mmvq_slots_multi_kernel<T, 8, S><<<gm, block, 0, s>>>(slots, rb, n_in, n_out); \
+            check("iq_mmvq_slots"); return; }
+        STRATA_MULTI(16) STRATA_MULTI(17) STRATA_MULTI(18) STRATA_MULTI(21) STRATA_MULTI(22)
+#undef STRATA_MULTI
+    }
     switch (t) {
 #define STRATA_MMVQ(T) case T: mmvq_slots_kernel<T, S><<<grid, block, 0, (cudaStream_t) stream>>>(slots, rb, n_in, n_out); break;
         STRATA_MMVQ_FMTS(STRATA_MMVQ)

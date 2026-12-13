@@ -10,7 +10,7 @@
 
 #include <cstdlib>
 
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(GGML_USE_HIP) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
 
 namespace strata::poly {
 struct Q4BitplaneHead {};
@@ -45,7 +45,16 @@ struct Q4BitplaneHead {
     int n_tiles = 0;         // (n_out + 15) / 16
     int nb32 = 0;            // n_in / 32
     static constexpr int kMaxT = 16;
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(GGML_USE_HIP)
+    // HIP: residual groups, default 8 as on CUDA.  32 (-DSTRATA_VH_RHO_GROUPS=32) was measured on gfx1011: stage 1
+    // +12% and no fewer stage-2 rows on flat logits (every row is a contender there), so it stays 8.
+#ifndef STRATA_VH_RHO_GROUPS
+#define STRATA_VH_RHO_GROUPS 8
+#endif
+    static constexpr int kRhoGroups = STRATA_VH_RHO_GROUPS;
+#else
     static constexpr int kRhoGroups = 8;
+#endif
     const void* raw_w = nullptr;
     uint2* hi_tiled = nullptr;      // ALL types: uint2[n_tiles * nb32 * 32] (4-bit nibbles, m16n8k32, ~254 MiB @ 248K x 2048)
     uint16_t* d_tiled = nullptr;    // ALL types: uint16_t[n_tiles * nb32 * 16] (~31.8 MiB @ 248K x 2048)
@@ -58,6 +67,9 @@ struct Q4BitplaneHead {
     float* d_tile_hi = nullptr;     // [16][n_tiles] (~993 KiB for 248K vocab x 16 tokens)
     unsigned long long* d_seed_best = nullptr; // [16] packed (ordered_u32(approx) << 32) | (~row)
     unsigned long long* d_best = nullptr;      // [16] packed (ordered_u32(exact_val) << 32) | (~row)
+    float* d_blk_lo = nullptr;                 // HIP: [16][n_blk1] each stage-1 block's best lower bound
+    unsigned long long* d_blk_seed = nullptr;  // HIP: [16][n_blk1] each stage-1 block's best approximate row
+    int n_blk1 = 0;                            // stage-1 blocks: (n_tiles + 3) / 4
     size_t total_bytes = 0;
 };
 
@@ -76,9 +88,16 @@ struct Q81Block {
 };
 static_assert(sizeof(Q81Block) == 36);
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(GGML_USE_HIP)
+// HIP: no mma.sync.  Stage 1 runs vhead_stage1_dp4a_kernel (v_dot4_i32_i8 on gfx1011/1012/103x/gfx9); the repack,
+// prep, seed and stage-2 kernels are shared with CUDA through the hip_compat layer.
+#define STRATA_Q4_BP_HIP 1
+#define STRATA_Q4_BP_SM80 0
+#elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#define STRATA_Q4_BP_HIP 0
 #define STRATA_Q4_BP_SM80 1
 #else
+#define STRATA_Q4_BP_HIP 0
 #define STRATA_Q4_BP_SM80 0
 #endif
 
@@ -712,6 +731,293 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
 #endif
 }
 
+#if STRATA_Q4_BP_HIP
+// ---- Stage 1 Screen, HIP: dp4a over the same 4-bit hi_tiled fragments (no tensor cores on RDNA1/2) ----
+// Each lane keeps the m16n8k32 A-fragment it would have fed mma.sync: rows g and g+8, k-segments tig*4 and
+// 16+tig*4 of each 32-wide block.  Per live token it takes four signed dot4s against that token's activations in
+// shared memory; the block's scale factors distribute over the four lanes' partial sums, so the lanes accumulate
+// scaled float partials and reduce across tig once after the K loop (additive x_sum terms go to tig 0 only).
+// One warp = one 16-row tile, as in the tensor-core kernel; MAXT is the compile-time token bound (4, 8 or 16).
+__device__ __forceinline__ int vh_dot4(int a, int b, int c) {
+#if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || \
+    defined(__gfx1011__) || defined(__gfx1012__) || defined(__gfx1030__) || defined(__gfx1031__) || \
+    defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__) || \
+    defined(__gfx1036__) || defined(__GFX11__) || defined(__GFX12__)
+    return __builtin_amdgcn_sdot4(a, b, c, false);
+#else
+    return STRATA_DP4A(a, b, c);
+#endif
+}
+
+// HIP-only one-time relayout of hi_tiled for the dp4a screen.  The mma layout keeps row g's four signed nibbles in
+// the low 16 bits of a word and row g+8's in the high 16, which costs ~10 ALU ops a word to sign-extend into bytes.
+// Here byte j of a word becomes (row g's nibble j ^ 8) | (row g+8's nibble j ^ 8) << 4: unsigned a+8 in [0, 15], so
+// one mask (or shift and mask) gives a row's four bytes, and dot(a, x) = dot(a+8, x) - 8 * sum(x) exactly.
+__device__ __forceinline__ uint32_t vh_interleave_u4(uint32_t w) {
+    uint32_t out = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t a = ((w >> (4 * j)) & 0xFu) ^ 8u;
+        const uint32_t b = ((w >> (16 + 4 * j)) & 0xFu) ^ 8u;
+        out |= (a | (b << 4)) << (8 * j);
+    }
+    return out;
+}
+__global__ void vhead_relayout_hip_kernel(uint2* __restrict__ hi, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    uint2 v = hi[i];
+    v.x = vh_interleave_u4(v.x);
+    v.y = vh_interleave_u4(v.y);
+    hi[i] = v;
+}
+
+template <int MODE, int MAXT>
+__global__ void __launch_bounds__(128) vhead_stage1_dp4a_kernel(
+    const uint2* __restrict__ hi_tiled, const uint16_t* __restrict__ d_tiled, const uint16_t* __restrict__ m_tiled,
+    const uint16_t* __restrict__ rho_sb, const Q81Block* __restrict__ xq, const float* __restrict__ x_norm_sb,
+    const float* __restrict__ x_sum, int n_in, int n_out, int T,
+    int32_t* __restrict__ d_max_lo, float* __restrict__ d_tile_hi,
+    unsigned long long* __restrict__ d_seed_best, float* __restrict__ blk_lo,
+    unsigned long long* __restrict__ blk_seed) {
+    constexpr bool IS_Q6K = (MODE == 1);
+    constexpr bool HAS_OFF = (MODE == 2);
+    constexpr int WARPS = 4;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+    const int nb32 = n_in >> 5;
+    const int n_tiles = (n_out + 15) >> 4;
+    const int tile = (int) blockIdx.x * WARPS + warp;
+    const bool tile_valid = (tile < n_tiles);
+
+    __shared__ alignas(16) int8_t s_xq[MAXT * 256];
+    __shared__ float s_dx[MAXT * 8];
+    __shared__ float s_xsum[IS_Q6K ? 1 : (MAXT * 8)];
+    __shared__ float s_xnorm_sb[MAXT][kRhoGroups];
+
+    for (int idx = tid; idx < MAXT * kRhoGroups; idx += 128) {
+        const int t = idx / kRhoGroups;
+        const int gg = idx - t * kRhoGroups;
+        s_xnorm_sb[t][gg] = t < T ? x_norm_sb[(size_t) t * kRhoGroups + gg] : 0.0f;
+    }
+
+    const int r_base = tile << 4;
+    const int r0 = r_base + g;
+    const int r1 = r_base + 8 + g;
+    const bool v0 = tile_valid && r0 < n_out;
+    const bool v1 = tile_valid && r1 < n_out;
+
+    float acc0[MAXT], acc1[MAXT];
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+
+    const uint2* hi2_base = tile_valid ? (hi_tiled + (size_t) tile * nb32 * 32u + lane) : nullptr;
+    const uint16_t* dt_base = tile_valid ? (d_tiled + (size_t) tile * nb32 * 16u) : nullptr;
+    const uint16_t* mt_base = (tile_valid && HAS_OFF) ? (m_tiled + (size_t) tile * nb32 * 16u) : nullptr;
+    const float add_w = (tig == 0) ? 1.0f : 0.0f;   // additive terms: once per row, not once per lane
+
+    for (int k_blk0 = 0; k_blk0 < nb32; k_blk0 += 8) {
+        for (int idx = tid; idx < MAXT * 8; idx += 128) {
+            const int t = idx >> 3;
+            const int b = idx & 7;
+            uint4* dst4 = reinterpret_cast<uint4*>(s_xq + idx * 32);
+            if (t < T) {
+                const Q81Block& blk = xq[(size_t) t * nb32 + k_blk0 + b];
+                const float dx = __low2float(blk.ds);
+                s_dx[idx] = (MODE == 0) ? (16.0f * dx) : dx;
+                if constexpr (HAS_OFF) {
+                    s_xsum[idx] = x_sum[(size_t) t * nb32 + (k_blk0 + b)];
+                } else if constexpr (!IS_Q6K) {
+                    s_xsum[idx] = 8.0f * x_sum[(size_t) t * nb32 + (k_blk0 + b)];
+                }
+                const uint32_t* src32 = reinterpret_cast<const uint32_t*>(blk.qs);
+                dst4[0] = make_uint4(src32[0], src32[1], src32[2], src32[3]);
+                dst4[1] = make_uint4(src32[4], src32[5], src32[6], src32[7]);
+            } else {
+                s_dx[idx] = 0.0f;
+                if constexpr (!IS_Q6K) s_xsum[idx] = 0.0f;
+                dst4[0] = make_uint4(0u, 0u, 0u, 0u);
+                dst4[1] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        if (tile_valid) {
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const uint2 pk = __ldg(hi2_base + (size_t) (k_blk0 + b) * 32u);
+                // relaid out (vhead_relayout_hip_kernel): unsigned a+8 bytes, row g low nibbles, row g+8 high
+                const int a0 = (int) (pk.x & 0x0F0F0F0Fu);          // row g,   k tig*4
+                const int a1 = (int) ((pk.x >> 4) & 0x0F0F0F0Fu);   // row g+8, k tig*4
+                const int a2 = (int) (pk.y & 0x0F0F0F0Fu);          // row g,   k 16+tig*4
+                const int a3 = (int) ((pk.y >> 4) & 0x0F0F0F0Fu);   // row g+8, k 16+tig*4
+                const uint16_t* db = dt_base + (size_t) (k_blk0 + b) * 16u;
+                const float dw0 = __half2float(__ushort_as_half(__ldg(db + g)));
+                const float dw1 = __half2float(__ushort_as_half(__ldg(db + 8 + g)));
+                float off0 = 0.0f, off1 = 0.0f;
+                if constexpr (HAS_OFF) {
+                    const uint16_t* mb = mt_base + (size_t) (k_blk0 + b) * 16u;
+                    off0 = add_w * __half2float(__ushort_as_half(__ldg(mb + g)));
+                    off1 = add_w * __half2float(__ushort_as_half(__ldg(mb + 8 + g)));
+                }
+#pragma unroll
+                for (int t = 0; t < MAXT; ++t) {
+                    if (t >= T) break;
+                    const int8_t* xs = s_xq + (t * 8 + b) * 32 + tig * 4;
+                    const int xa = *reinterpret_cast<const int*>(xs);
+                    const int xb = *reinterpret_cast<const int*>(xs + 16);
+                    const int sx8 = 8 * vh_dot4(0x01010101, xb, vh_dot4(0x01010101, xa, 0));
+                    const int p0 = vh_dot4(a2, xb, vh_dot4(a0, xa, 0)) - sx8;
+                    const int p1 = vh_dot4(a3, xb, vh_dot4(a1, xa, 0)) - sx8;
+                    const float f0 = (float) p0;   // |p| <= 8*127*8: exact in fp32
+                    const float f1 = (float) p1;
+                    const float dx = s_dx[t * 8 + b];
+                    if constexpr (IS_Q6K) {
+                        acc0[t] = fmaf(dw0 * dx, f0, acc0[t]);
+                        acc1[t] = fmaf(dw1 * dx, f1, acc1[t]);
+                    } else if constexpr (HAS_OFF) {
+                        const float xs_ = s_xsum[t * 8 + b];
+                        acc0[t] = fmaf(dw0 * dx, f0, fmaf(off0, xs_, acc0[t]));
+                        acc1[t] = fmaf(dw1 * dx, f1, fmaf(off1, xs_, acc1[t]));
+                    } else {
+                        const float xs_ = add_w * s_xsum[t * 8 + b];
+                        acc0[t] = fmaf(dw0, fmaf(dx, f0, xs_), acc0[t]);
+                        acc1[t] = fmaf(dw1, fmaf(dx, f1, xs_), acc1[t]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // no early return for a tile past the end: every warp meets the block's barrier below (its rows are all
+    // invalid, so its lo/hi/ap are the sentinels and it writes nothing)
+    __shared__ float s_lo[WARPS][MAXT];
+    __shared__ unsigned long long s_seed[WARPS][MAXT];
+
+    // the four lanes of a row hold partial sums over their k-segments
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) {
+        acc0[t] += __shfl_xor_sync(0xffffffffu, acc0[t], 1);
+        acc0[t] += __shfl_xor_sync(0xffffffffu, acc0[t], 2);
+        acc1[t] += __shfl_xor_sync(0xffffffffu, acc1[t], 1);
+        acc1[t] += __shfl_xor_sync(0xffffffffu, acc1[t], 2);
+    }
+
+    static_assert(kRhoGroups % 8 == 0, "rho groups load 8 fp16 at a time");
+    float r0_g[kRhoGroups], r1_g[kRhoGroups];
+#pragma unroll
+    for (int q = 0; q < kRhoGroups / 8; ++q) {
+        const uint4 pk0 = v0 ? __ldg(reinterpret_cast<const uint4*>(rho_sb + (size_t) r0 * kRhoGroups) + q)
+                             : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 pk1 = v1 ? __ldg(reinterpret_cast<const uint4*>(rho_sb + (size_t) r1 * kRhoGroups) + q)
+                             : make_uint4(0u, 0u, 0u, 0u);
+        const __half2* h0 = reinterpret_cast<const __half2*>(&pk0);
+        const __half2* h1 = reinterpret_cast<const __half2*>(&pk1);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f0 = __half22float2(h0[j]);
+            const float2 f1 = __half22float2(h1[j]);
+            r0_g[8 * q + 2 * j + 0] = f0.x; r0_g[8 * q + 2 * j + 1] = f0.y;
+            r1_g[8 * q + 2 * j + 0] = f1.x; r1_g[8 * q + 2 * j + 1] = f1.y;
+        }
+    }
+
+#pragma unroll
+    for (int tc = 0; tc < MAXT; ++tc) {
+        if (tc >= T) break;   // uniform across the warp
+        const float ap0 = acc0[tc];
+        const float ap1 = acc1[tc];
+        float rad0 = 0.0f, rad1 = 0.0f;
+#pragma unroll
+        for (int gg = 0; gg < kRhoGroups; ++gg) {
+            const float xn = s_xnorm_sb[tc][gg];
+            rad0 = fmaf(r0_g[gg], xn, rad0);
+            rad1 = fmaf(r1_g[gg], xn, rad1);
+        }
+        rad0 += 1e-3f * fabsf(ap0) + 1e-4f;
+        rad1 += 1e-3f * fabsf(ap1) + 1e-4f;
+        const float lo0 = v0 ? (ap0 - rad0) : -1e30f;
+        const float hi0 = v0 ? (ap0 + rad0) : -1e38f;
+        const float lo1 = v1 ? (ap1 - rad1) : -1e30f;
+        const float hi1 = v1 ? (ap1 + rad1) : -1e38f;
+        float tile_lo = fmaxf(lo0, lo1);
+        float tile_hi = fmaxf(hi0, hi1);
+        const float my_ap0 = v0 ? ap0 : -1e38f;
+        const float my_ap1 = v1 ? ap1 : -1e38f;
+        float best_ap = (my_ap1 > my_ap0) ? my_ap1 : my_ap0;
+        int32_t best_r = (my_ap1 > my_ap0) ? r1 : r0;
+#pragma unroll
+        for (int o = 4; o < 32; o <<= 1) {
+            tile_lo = fmaxf(tile_lo, __shfl_xor_sync(0xffffffffu, tile_lo, o));
+            tile_hi = fmaxf(tile_hi, __shfl_xor_sync(0xffffffffu, tile_hi, o));
+            const float o_ap = __shfl_xor_sync(0xffffffffu, best_ap, o);
+            const int32_t o_r = __shfl_xor_sync(0xffffffffu, best_r, o);
+            if (o_ap > best_ap || (o_ap == best_ap && o_r < best_r)) {
+                best_ap = o_ap;
+                best_r = o_r;
+            }
+        }
+        if (lane == 0) {
+            if (tile_valid) d_tile_hi[(size_t) tc * (size_t) n_tiles + (size_t) tile] = tile_hi;
+            s_lo[warp][tc] = tile_lo;
+            s_seed[warp][tc] = tile_valid ? pack_val_row(best_ap, best_r) : 0ull;
+        }
+    }
+    // one global atomic per block and token, not per warp: under contention (one address per token for all
+    // 15,520 tiles) the per-warp atomics cost ~0.5 ms on gfx1011 when the logits are sharp
+    __syncthreads();
+    if (tid < T && tid < MAXT) {
+        float lo = s_lo[0][tid];
+        unsigned long long sd = s_seed[0][tid];
+#pragma unroll
+        for (int w = 1; w < WARPS; ++w) {
+            lo = fmaxf(lo, s_lo[w][tid]);
+            sd = s_seed[w][tid] > sd ? s_seed[w][tid] : sd;
+        }
+        const size_t at = (size_t) tid * gridDim.x + blockIdx.x;
+        blk_lo[at] = lo;
+        blk_seed[at] = sd;
+    }
+    (void) d_max_lo; (void) d_seed_best;
+}
+
+// The block results of stage 1 to each token's max lower bound and seed row: no global atomics in stage 1.
+__global__ void __launch_bounds__(256) vhead_reduce_blocks_kernel(const float* __restrict__ blk_lo,
+                                                                  const unsigned long long* __restrict__ blk_seed,
+                                                                  int n_blk, int32_t* __restrict__ d_max_lo,
+                                                                  unsigned long long* __restrict__ d_seed_best) {
+    const int t = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    float lo = -1e30f;
+    unsigned long long sd = 0ull;
+    for (int b = tid; b < n_blk; b += 256) {
+        lo = fmaxf(lo, blk_lo[(size_t) t * n_blk + b]);
+        const unsigned long long v = blk_seed[(size_t) t * n_blk + b];
+        sd = v > sd ? v : sd;
+    }
+    __shared__ float s_l[256];
+    __shared__ unsigned long long s_s[256];
+    s_l[tid] = lo;
+    s_s[tid] = sd;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) {
+        if (tid < o) {
+            s_l[tid] = fmaxf(s_l[tid], s_l[tid + o]);
+            s_s[tid] = s_s[tid + o] > s_s[tid] ? s_s[tid + o] : s_s[tid];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        d_max_lo[t] = float_to_ordered(s_l[0]);   // prep set it to -1e30; nothing else writes it before the seed
+        d_seed_best[t] = s_s[0];
+    }
+}
+#endif  // STRATA_Q4_BP_HIP
+
 // ---- Exact dot helpers for Seed & Stage 2 (bit-exact with native_mmvq.cu) ----
 
 __device__ __forceinline__ float exact_dot_q8_0_warp(const uint8_t* __restrict__ raw_w, int row,
@@ -910,17 +1216,81 @@ __global__ void vhead_extract_likeliest_kernel(const unsigned long long* __restr
     }
 }
 
+// STRATA_VH_TIME=1 (debug): event pairs around prep+stage 1 and seed+stage 2, read back 64 calls later (long done),
+// averaged to stderr every 512 calls.
+struct VhTimer {
+    static constexpr int kRing = 64;
+    cudaEvent_t ev[kRing][4] = {};
+    int n = 0;
+    double ms0 = 0, ms1 = 0, ms2 = 0;
+    int got = 0, tsum = 0;
+    int tr[kRing] = {};
+    bool on() {
+        static const bool v = [] { const char* e = std::getenv("STRATA_VH_TIME"); return e && e[0] == '1'; }();
+        return v;
+    }
+    void mark(int k, cudaStream_t s) {
+        cudaEvent_t& e = ev[n % kRing][k];
+        if (!e) (void) cudaEventCreate(&e);
+        (void) cudaEventRecord(e, s);
+    }
+    void close(int T) {
+        const int slot = n % kRing;
+        tr[slot] = T;
+        ++n;
+        if (n < kRing) return;
+        const int old = n % kRing;   // the oldest pair, recorded kRing calls ago
+        float a = 0, b = 0, c = 0;
+        if (cudaEventSynchronize(ev[old][2]) == cudaSuccess && cudaEventElapsedTime(&a, ev[old][0], ev[old][1]) == cudaSuccess &&
+            cudaEventElapsedTime(&b, ev[old][1], ev[old][2]) == cudaSuccess &&
+            cudaEventElapsedTime(&c, ev[old][0], ev[old][3]) == cudaSuccess) {
+            ms0 += c; ms1 += a; ms2 += b; tsum += tr[old];
+            static const int every = [] { const char* e = std::getenv("STRATA_VH_TIME_EVERY"); return e ? std::max(1, atoi(e)) : 512; }();
+            if (++got == every) {
+                std::fprintf(stderr, "strata-poly: bit-plane head %d calls: prep %.3f ms, prep+stage1 %.3f ms, seed+stage2 %.3f ms, avg T %.2f\n",
+                             got, ms0 / got, ms1 / got, ms2 / got, (double) tsum / got);
+                got = 0; ms0 = ms1 = ms2 = 0; tsum = 0;
+            }
+        }
+    }
+};
+VhTimer g_vh_timer;
+
 bool launch_stages(Q4BitplaneHead* h, const void* x_q8_1, int T, cudaStream_t s) {
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
+    const bool vt = g_vh_timer.on();
+    if (vt) g_vh_timer.mark(0, s);
     const bool is_q6k = (h->type == kTypeQ6_K);
     const bool has_off = (h->type == kTypeQ4_K || h->type == kTypeQ5_K);
 
     vhead_prep_kernel<<<(unsigned) T, 128, 0, s>>>(xq, h->n_in, T, h->d_x_norm, h->d_x_norm_sb,
                                                    h->d_x_sum, h->d_max_lo, h->d_seed_best, h->d_best);
 
+    if (vt) g_vh_timer.mark(3, s);
     const unsigned grid_s1 = (unsigned) ((h->n_tiles + 3) / 4);
     const int ntiles = T <= 8 ? 1 : 2;
 
+#if STRATA_Q4_BP_HIP
+    (void) ntiles;
+#define VH_S1(MODE, MT, MTAB)                                                                                    \
+    vhead_stage1_dp4a_kernel<MODE, MT><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, MTAB, h->rho_sb, xq,       \
+                                                               h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T, \
+                                                               h->d_max_lo, h->d_tile_hi, h->d_seed_best,       \
+                                                               h->d_blk_lo, h->d_blk_seed)
+#define VH_S1T(MODE, MTAB)                    \
+    do {                                      \
+        if (T <= 4) VH_S1(MODE, 4, MTAB);     \
+        else if (T <= 8) VH_S1(MODE, 8, MTAB); \
+        else VH_S1(MODE, 16, MTAB);           \
+    } while (0)
+    if (is_q6k) VH_S1T(1, nullptr);
+    else if (has_off) VH_S1T(2, h->m_tiled);
+    else VH_S1T(0, nullptr);
+#undef VH_S1T
+#undef VH_S1
+    vhead_reduce_blocks_kernel<<<(unsigned) T, 256, 0, s>>>(h->d_blk_lo, h->d_blk_seed, (int) grid_s1, h->d_max_lo,
+                                                              h->d_seed_best);
+#else
     if (is_q6k) {
         if (ntiles == 1)
             vhead_stage1_tc_kernel<1, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
@@ -949,8 +1319,24 @@ bool launch_stages(Q4BitplaneHead* h, const void* x_q8_1, int T, cudaStream_t s)
                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
     }
+#endif
+    // STRATA_VH_FULL=1 (debug): every tile's upper bound +3.4e38, so stage 2 scores all rows exactly; the picks
+    // must equal the pruned run's, which checks the stage-1 bounds are sound.
+    if (vt) g_vh_timer.mark(1, s);
+    static const bool vh_full = [] { const char* v = std::getenv("STRATA_VH_FULL"); return v && v[0] == '1'; }();
+    if (vh_full) (void) cudaMemsetAsync(h->d_tile_hi, 0x7f, (size_t) T * (size_t) h->n_tiles * sizeof(float), s);
 
+#if STRATA_Q4_BP_HIP
+    // 32 blocks a token left most of a 40-CU RDNA card idle whenever many tiles survive (flat logits: 8.8 ms);
+    // STRATA_VH_S2_BLOCKS overrides (debug)
+    static const unsigned s2_blocks = [] {
+        const char* e = std::getenv("STRATA_VH_S2_BLOCKS");
+        return e ? (unsigned) std::max(1, atoi(e)) : 320u;
+    }();
+    const dim3 grid_s2(s2_blocks, (unsigned) T);
+#else
     const dim3 grid_s2(32u, (unsigned) T);
+#endif
     if (h->type == kTypeQ6_K) {
         vhead_eval_seed_kernel<kTypeQ6_K><<<(unsigned) T, 32, 0, s>>>(
             reinterpret_cast<const uint8_t*>(h->raw_w), xq, h->n_in, h->n_out, h->d_seed_best, h->d_max_lo, h->d_best);
@@ -975,6 +1361,10 @@ bool launch_stages(Q4BitplaneHead* h, const void* x_q8_1, int T, cudaStream_t s)
         vhead_stage2_tiles_kernel<kTypeQ8_0><<<grid_s2, 128, 0, s>>>(
             reinterpret_cast<const uint8_t*>(h->raw_w), xq, h->n_in, h->n_out, h->n_tiles,
             h->d_max_lo, h->d_tile_hi, h->d_best);
+    }
+    if (vt) {
+        g_vh_timer.mark(2, s);
+        g_vh_timer.close(T);
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -1056,6 +1446,11 @@ Q4BitplaneHead* q4_lm_head_sm120_create(int ggml_type, const void* d_weights, in
               cudaMalloc(&h->d_tile_hi, scratch_tilehi) == cudaSuccess &&
               cudaMalloc(&h->d_seed_best, scratch_seed) == cudaSuccess &&
               cudaMalloc(&h->d_best, scratch_best) == cudaSuccess;
+    h->n_blk1 = (h->n_tiles + 3) / 4;
+#if STRATA_Q4_BP_HIP
+    ok = ok && cudaMalloc(&h->d_blk_lo, (size_t) Q4BitplaneHead::kMaxT * h->n_blk1 * sizeof(float)) == cudaSuccess &&
+         cudaMalloc(&h->d_blk_seed, (size_t) Q4BitplaneHead::kMaxT * h->n_blk1 * sizeof(unsigned long long)) == cudaSuccess;
+#endif
     if (!ok) {
         (void) cudaGetLastError();
         q4_lm_head_sm120_destroy(h);
@@ -1079,6 +1474,12 @@ Q4BitplaneHead* q4_lm_head_sm120_create(int ggml_type, const void* d_weights, in
         repack_q6_k_tiled_kernel<<<grid, 256>>>(reinterpret_cast<const uint8_t*>(d_weights),
                                                 h->hi_tiled, h->d_tiled, h->rho_sb, n_in, n_out);
     }
+#if STRATA_Q4_BP_HIP
+    {
+        const size_t n_hi = (size_t) h->n_tiles * (size_t) h->nb32 * 32u;
+        vhead_relayout_hip_kernel<<<(unsigned) ((n_hi + 255) / 256), 256>>>(h->hi_tiled, n_hi);
+    }
+#endif
     if (cudaDeviceSynchronize() != cudaSuccess) {
         (void) cudaGetLastError();
         q4_lm_head_sm120_destroy(h);
@@ -1100,6 +1501,8 @@ void q4_lm_head_sm120_destroy(Q4BitplaneHead* h) {
     if (h->d_tile_hi) cudaFree(h->d_tile_hi);
     if (h->d_seed_best) cudaFree(h->d_seed_best);
     if (h->d_best) cudaFree(h->d_best);
+    if (h->d_blk_lo) cudaFree(h->d_blk_lo);
+    if (h->d_blk_seed) cudaFree(h->d_blk_seed);
     delete h;
 }
 

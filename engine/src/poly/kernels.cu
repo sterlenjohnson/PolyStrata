@@ -199,6 +199,106 @@ __global__ void gemv_rows_kernel(const W* __restrict__ w1, const W* __restrict__
     }
 }
 
+// warp_sum's tree (xor 16..1, x[l] + x[l^o] each level) for N values at once: level s keeps half the live values,
+// the lane's bit (16 >> s) choosing the half.  Value i ends on lanes i * (32 / N) ..., bitwise warp_sum(v[i]).
+template<int N>
+__device__ __forceinline__ float warp_sum_n(float (&v)[N], int lane) {
+#pragma unroll
+    for (int s = 0; (N >> s) > 1; ++s) {
+        const int h = N >> (s + 1), o = 16 >> s;
+        const bool hi = (lane & o) != 0;
+#pragma unroll
+        for (int i = 0; i < h; ++i) {
+            const float send = hi ? v[i] : v[i + h];
+            const float keep = hi ? v[i + h] : v[i];
+            v[i] = keep + __shfl_xor_sync(0xffffffff, send, o, WARP);
+        }
+    }
+    float r = v[0];
+#pragma unroll
+    for (int o = 16 / N; o > 0; o >>= 1) r += __shfl_xor_sync(0xffffffff, r, o, WARP);
+    return r;
+}
+
+// gemv_kernel / gemv_pair_kernel / gemv_rows_kernel with OPB outputs a block: the same threads (blockDim), the same
+// values a thread (i = tid + k * blockDim, summed in k order from 0), warp_sum's tree, then the warps' partials in
+// warp order from 0 - so the same bits - but the input is read once a block (into registers) and the OPB * MT warp
+// sums share one reduction.  rows <= MT tokens, n_in <= blockDim * V.
+template<typename W, int OPB, int MT, int V>
+__global__ void gemv_rowsx_kernel(const W* __restrict__ w1, const W* __restrict__ w2, const float* __restrict__ x,
+                                  float* __restrict__ y1, float* __restrict__ y2, int n_in, int n_out1, int n_out2,
+                                  int rows) {
+    constexpr int N = OPB * MT, SP = 32 / N;
+    static_assert(N <= 32 && (N & (N - 1)) == 0, "N");
+    __shared__ float part[32][N];
+    const int tid = int(threadIdx.x), lane = tid & 31, warp = tid >> 5, nt = int(blockDim.x);
+    const int o0 = int(blockIdx.x) * OPB, total = n_out1 + n_out2;
+    float wv[OPB][V];
+#pragma unroll
+    for (int j = 0; j < OPB; ++j) {
+        const int ob = o0 + j;
+        const bool second = ob >= n_out1;
+        const W* wr = ob < total ? (second ? w2 + size_t(ob - n_out1) * n_in : w1 + size_t(ob) * n_in) : w1;
+#pragma unroll
+        for (int k = 0; k < V; ++k) {
+            const int i = tid + k * nt;
+            wv[j][k] = (ob < total && i < n_in) ? ldw(wr, i) : 0.0f;
+        }
+    }
+    float xv[MT][V];
+#pragma unroll
+    for (int t = 0; t < MT; ++t)
+#pragma unroll
+        for (int k = 0; k < V; ++k) {
+            const int i = tid + k * nt;
+            xv[t][k] = (t < rows && i < n_in) ? x[size_t(t) * n_in + i] : 0.0f;
+        }
+    float p[N];
+#pragma unroll
+    for (int j = 0; j < OPB; ++j)
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int k = 0; k < V; ++k) {
+                const int i = tid + k * nt;
+                if (i < n_in) acc += wv[j][k] * xv[t][k];
+            }
+            p[j * MT + t] = acc;
+        }
+    const float r = warp_sum_n<N>(p, lane);
+    if ((lane % SP) == 0) part[warp][lane / SP] = r;
+    __syncthreads();
+    if (tid < N) {
+        const int j = tid / MT, t = tid % MT, ob = o0 + j;
+        if (t < rows && ob < total) {
+            float s = 0.0f;
+            for (int k = 0; k < nt / WARP; ++k) s += part[k][tid];
+            const bool second = ob >= n_out1;
+            (second ? y2 : y1)[size_t(t) * (second ? n_out2 : n_out1) + (second ? ob - n_out1 : ob)] = s;
+        }
+    }
+}
+
+// STRATA_GEMV_X=OPB (opt-in): gemv_rowsx_kernel for 1..8 tokens; false where it does not apply.
+template<typename W>
+bool gemv_x(const W* w1, const W* w2, const float* x, float* y1, float* y2, int n_in, int n_out1, int n_out2,
+            int rows, int threads, cudaStream_t st) {
+    static const int opb = [] { const char* v = std::getenv("STRATA_GEMV_X"); return v ? std::atoi(v) : 0; }();
+    if (opb <= 0 || rows < 1 || rows > 8 || n_in > threads * 4 || threads / WARP > 32 || threads % WARP) return false;
+    const int total = n_out1 + n_out2;
+#define GX(O, T) gemv_rowsx_kernel<W, O, T, 4><<<(total + O - 1) / O, threads, 0, st>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows)
+    if (opb == 1) {   // measured best on gfx1011 (graph replay, BF16 2x2048 -> 256): 4 a block for one token, else 2
+        if (rows == 1) GX(4, 1); else if (rows == 2) GX(2, 2); else if (rows <= 4) GX(2, 4); else GX(2, 8);
+    }
+    else if (rows == 1) { if (opb >= 8) GX(8, 1); else if (opb >= 4) GX(4, 1); else GX(2, 1); }
+    else if (rows == 2) { if (opb >= 8) GX(8, 2); else if (opb >= 4) GX(4, 2); else GX(2, 2); }
+    else if (rows <= 4) { if (opb >= 8) GX(8, 4); else if (opb >= 4) GX(4, 4); else GX(2, 4); }
+    else { if (opb >= 4) GX(4, 8); else GX(2, 8); }
+#undef GX
+    return true;
+}
+
 }  // namespace
 
 // The threads of a block that sums over n values.  A thread reads its values one after the other, and a kernel
@@ -222,6 +322,7 @@ bool gemv_rows_fit(int n_in, int threads, int rows) {
 template<typename W>
 void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
     const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
+    if (rows_per_x == n_out && n_in >= 128 && gemv_x<W>(w, w, x, y, y, n_in, n_out, 0, rows, threads, (cudaStream_t) stream)) return;
     if (rows_per_x == n_out && gemv_rows_fit(n_in, threads, rows)) {
         gemv_rows_kernel<W><<<n_out, threads, 0, (cudaStream_t) stream>>>(w, w, x, y, y, n_in, n_out, 0, rows);
         return;
@@ -3633,6 +3734,9 @@ void gemv_bf16(const uint16_t* w, const float* x, float* y, int n_in, int n_out,
 void gemv_pair(int type, const void* w1, const void* w2, const float* x, float* y1, float* y2, int n_in, int n_out1,
                int n_out2, int rows, void* stream) {
     const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
+    if (n_in >= 128 && (type == 1 ? gemv_x<uint16_t>((const uint16_t*) w1, (const uint16_t*) w2, x, y1, y2, n_in, n_out1, n_out2, rows, threads, cs(stream))
+                                  : gemv_x<float>((const float*) w1, (const float*) w2, x, y1, y2, n_in, n_out1, n_out2, rows, threads, cs(stream))))
+        return;
     if (gemv_rows_fit(n_in, threads, rows)) {
         if (type == 1)
             gemv_rows_kernel<uint16_t><<<n_out1 + n_out2, threads, 0, cs(stream)>>>(
@@ -3723,6 +3827,16 @@ void gemm_f32(void* blas, const float* w, const float* x, float* y, int n_in, in
                                 SMALL_TOK * WARP, 0, stream>>>(w, x, y, n_in, n_out, rows);
         return;
     }
+#if defined(STRATA_USE_HIP)
+    // LOCAL PATCH (gfx1011): rocBLAS ships no gfx1011 library (1010/1012 aliases fail at launch),
+    // so large single-group projections take the tile path instead of cublasSgemm.
+    if (groups == 1) {
+        cudaStream_t stream = nullptr;
+        blas_ck(cublasGetStream(h, &stream), "cublasGetStream");
+        gemm_tile<64, 128, 4, 4>(w, x, y, n_in, n_out, rows, stream);
+        return;
+    }
+#endif
     if (groups == 1) {
         blas_ck(cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, n_out, rows, n_in, &one, w, n_in, x, n_in, &zero, y, n_out),
                 "a batch's projection");

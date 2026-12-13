@@ -8442,6 +8442,47 @@ void Engine::pool_take(const Layer& L, int il, CpuExpert* host, int n) {
     }
 }
 
+// STRATA_HEAD_TIME=1 (debug): GPU time of the one-token greedy output head (native lin+likeliest or the bit-plane
+// head), event pairs read back 64 tokens later, averaged to stderr every 256 tokens.  mark(-1) is a no-op hook.
+void Engine::head_timer_mark(int k) {
+    static const bool on = [] { const char* e = std::getenv("STRATA_HEAD_TIME"); return e && e[0] == '1'; }();
+    if (!on || k < 0) return;
+    static cudaEvent_t ev[64][2] = {};
+    static long n = 0, got = 0;
+    static double ms = 0;
+    cudaEvent_t& e = ev[n % 64][k];
+    if (!e) (void) cudaEventCreate(&e);
+    (void) cudaEventRecord(e, cs(st_));
+    if (k == 0) return;
+    ++n;
+    if (n < 64) return;
+    const long old = n % 64;
+    float a = 0;
+    if (cudaEventSynchronize(ev[old][1]) == cudaSuccess && cudaEventElapsedTime(&a, ev[old][0], ev[old][1]) == cudaSuccess) {
+        ms += a;
+        if (++got % 256 == 0) std::fprintf(stderr, "strata-poly: output head %ld tokens: %.3f ms\n", got, ms / got);
+    }
+}
+
+// The host's wait for a layer's routing.  STRATA_ROUTER_SPIN=1 (opt-in) polls the event instead of the blocking
+// sync: on HIP the device keeps its default wait policy (no cudaInitDevice(ScheduleSpin) there), and the blocking
+// sync's thread wake-up lands on every layer's critical path - the jitter Rhyolite's nice -10 / autogroup tuning
+// attacks, without root.  Costs one busy core while it waits.
+void Engine::router_sync() {
+    static const bool spin = [] {
+        const char* v = std::getenv("STRATA_ROUTER_SPIN");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (spin) {
+        cudaError_t e;
+        while ((e = cudaEventQuery((cudaEvent_t) ev_)) == cudaErrorNotReady) {
+        }
+        ck(e, "router");
+        return;
+    }
+    ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
+}
+
 // Expert e of layer il's bytes in its pool_ slot, or nullptr: none, or still being read.
 const uint8_t* Engine::pool_has(int il, int e) const {
     const int32_t v = pool_ ? pool_of_[(size_t) il * n_expert_ + (size_t) e] : -1;
@@ -8462,7 +8503,7 @@ void Engine::pool_read(const Layer& L, PoolRead& r) {
 bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     const size_t e_row = (size_t) n_embd_;
     Clock::time_point t0 = Clock::now();
-    ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
+    router_sync();
     stats_.route_wait_ms += ms_since(t0);
     if (block_pass_) route_block(il, h_rl_, n);
     if (pool_ && prompt_rows_ >= 4096 && !block_pass_) {
@@ -8949,7 +8990,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
     }
     const size_t e_row = (size_t) n_embd_;
     Clock::time_point t0 = Clock::now();
-    ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
+    router_sync();
     stats_.route_wait_ms += ms_since(t0);
     if (block_pass_) route_block(il, h_rl_, n);
     if (pool_ && prompt_rows_ >= 4096 && !block_pass_) {
@@ -11545,7 +11586,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     }
 
     const Clock::time_point t0 = Clock::now();
-    ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
+    router_sync();
     if (ahead && !early && !freeze_experts_) route_ms_ = ms_since(t0);
     stats_.route_wait_ms += ms_since(t0);
 
@@ -14563,13 +14604,17 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
                 layer_tail(L, il, 1);
             }
             output_rows(0, 1, xn_);
+            head_timer_mark(0);
             if (picks && try_bitplane_picks(xn_, 1, d_picks_)) {
+                head_timer_mark(1);
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
+            } else if (head_timer_mark(-1), false) {
             } else {
                 lin(output_, xn_, logits_, 1);
                 finish_logits(logits_, 1);
                 if (picks) {
                     likeliest(logits_, n_vocab_, d_picks_, st_);
+                    head_timer_mark(1);
                     ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
                 } else {
                     ck(cudaMemcpyAsync(h_logits_, logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
