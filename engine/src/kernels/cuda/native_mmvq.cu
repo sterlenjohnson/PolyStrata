@@ -2015,10 +2015,72 @@ bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int 
     }
 }
 #endif
+// native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS> with a warp a row (STRATA_MULTI_WARP=K: K rows a warp): lane x does
+// the work of the block's threads (v, x), v = 0..WARPS-1 - the same blocks kbx in the same order into the same per-thread
+// sums - then adds them v = 0..WARPS-1 as warp 0's join with the partials does, then warp_sum: the same bits, without
+// the shared memory and barrier.  NCOLS tokens of a verify window.
+template<typename F, int NCOLS, int K>
+__launch_bounds__(WARPS * WARP)
+__global__ void multi_warp_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                  float* __restrict__ y, int n_in, int n_out) {
+    pdl_trigger();
+    pdl_wait();
+    constexpr int BPI = F::BPI;   // NW == WARPS
+    const int lane = int(threadIdx.x);
+    const int row0 = (int(blockIdx.x) * WARPS + int(threadIdx.y)) * K;
+    const int blocks_per_row = n_in / F::DIV;
+    const int x_stride = n_in / Q8K;
+    float t[NCOLS][K][WARPS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+        for (int r = 0; r < K; ++r)
+#pragma unroll
+            for (int v = 0; v < WARPS; ++v) t[j][r][v] = 0.0f;
+    for (int base = 0; base < blocks_per_row; base += BPI) {
+#pragma unroll
+        for (int v = 0; v < WARPS; ++v) {
+            const int tid = WARP * v + lane;
+            const int kbx = base + tid / F::T;
+            if (kbx >= blocks_per_row) continue;
+            const int kby = kbx * F::KBY;
+            const int kqs = F::kqs(tid);
+#pragma unroll
+            for (int r = 0; r < K; ++r) {
+                if (row0 + r < n_out) {
+                    const typename F::W wv = F::load(w + std::size_t(row0 + r) * blocks_per_row + kbx, kqs);
+#pragma unroll
+                    for (int j = 0; j < NCOLS; ++j) t[j][r][v] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+        for (int r = 0; r < K; ++r) {
+            float s = t[j][r][0];
+#pragma unroll
+            for (int v = 1; v < WARPS; ++v) s += t[j][r][v];
+            s = warp_sum(s);
+            if (lane == 0 && row0 + r < n_out) y[std::size_t(j) * n_out + row0 + r] = s;
+        }
+}
+
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    if constexpr (NCOLS >= 2 && NCOLS <= 4) {
+        static const int mw = [] { const char* v = std::getenv("STRATA_MULTI_WARP"); return v ? std::atoi(v) : 0; }();
+        if (mw > 0 && !s26_tsum_on() && !std::getenv("STRATA_B6_MMVQ_ROWS") && n_in / F::DIV >= F::BPI) {
+            const unsigned rows_a_block = unsigned(WARPS * (mw >= 2 ? 2 : 1));
+            const unsigned blocks = unsigned((std::size_t(n_out) + rows_a_block - 1) / rows_a_block);
+            if (mw >= 2) launch_pdl(multi_warp_kernel<F, NCOLS, 2>, dim3(blocks), dim3(WARP, WARPS), 0, s, w, x, y, n_in, n_out);
+            else launch_pdl(multi_warp_kernel<F, NCOLS, 1>, dim3(blocks), dim3(WARP, WARPS), 0, s, w, x, y, n_in, n_out);
+            return;
+        }
+    }
     if (b6_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_B6_MMVQ_ROWS
 #if !defined(__HIPCC__)
     if (q8_v70_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_V70 (Volta)
