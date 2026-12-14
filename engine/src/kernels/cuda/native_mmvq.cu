@@ -3991,6 +3991,104 @@ void planar_q5k_launch(const void* w, const void* x, float* y, int n_in, int n_o
     planar_q5k_kernel<R, NC><<<(n_out + R - 1) / R, dim3(32, R), 0, s>>>((const uint32_t*) w, (const Q81Block*) x, y,
                                                                          n_in / 32, n_out);
 }
+// Planar Q6_K (Citron's k_tile with six): a tile is 4 Q6_K blocks (840 bytes).  Planes 0..3 the low nibbles
+// (as Q5_K), words 128..159 and 160..191 the two high bits of code groups 0..3 and 4..7 (2 bits a group, bits
+// 2(j%4)), bytes 768..831 the int8 scales (lane l's two at 2l, 2l+1), bytes 832..839 the four d.
+template<int R, int NC>
+__global__ __launch_bounds__(32 * R) void planar_q6k_kernel(const uint32_t* __restrict__ W, const Q81Block* __restrict__ x,
+                                                          float* __restrict__ y, int nb32, int n_out) {
+    const int row = blockIdx.x * R + threadIdx.y, ln = threadIdx.x;
+    if (row >= n_out) return;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.f;
+#pragma unroll 2
+    for (int i = ln; i < nb32; i += 32) {
+        const int idx = row * nb32 + i, l = idx & 31;
+        const uint32_t* t = W + (std::size_t) (idx >> 5) * 210;
+        const uint32_t h0 = t[128 + l], h1 = t[160 + l];
+        int wv[8];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t w = t[32 * p + l];
+            const uint32_t ha = p < 2 ? h0 : h1;
+            wv[2 * p] = (int) ((w & 0x0f0f0f0fu) | (((ha >> (2 * ((2 * p) % 4))) & 0x03030303u) << 4));
+            wv[2 * p + 1] = (int) (((w >> 4) & 0x0f0f0f0fu) | (((ha >> (2 * ((2 * p + 1) % 4))) & 0x03030303u) << 4));
+        }
+        const uint32_t scw = t[192 + (l >> 1)];
+        const int sc0 = (int) (int8_t) (scw >> (16 * (l & 1))), sc1 = (int) (int8_t) (scw >> (16 * (l & 1) + 8));
+        const uint32_t dw = t[208 + (l >> 4)];
+        const uint16_t dh = (uint16_t) (dw >> (16 * ((l >> 3) & 1)));
+        const float d = __half2float(*(const half*) &dh);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const Q81Block& b = x[(std::size_t) c * nb32 + i];
+            const int* q = (const int*) b.qs;
+            int s0 = 0, s1 = 0, x0 = 0, x1 = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { s0 = planar_dot4(wv[j], q[j], s0); x0 = planar_dot4(0x01010101, q[j], x0); }
+#pragma unroll
+            for (int j = 4; j < 8; ++j) { s1 = planar_dot4(wv[j], q[j], s1); x1 = planar_dot4(0x01010101, q[j], x1); }
+            acc[c] += __low2float(b.ds) * d * (float) (sc0 * (s0 - 32 * x0) + sc1 * (s1 - 32 * x1));
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float v = acc[c];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, 32);
+        if (ln == 0) y[(std::size_t) c * n_out + row] = v;
+    }
+}
+__global__ void planar_q6k_unpack_kernel(const uint32_t* __restrict__ W, uint8_t* __restrict__ out, int n_blocks) {
+    const int blk = blockIdx.x * blockDim.x + threadIdx.x;
+    if (blk >= n_blocks) return;
+    const uint32_t* t = W + (std::size_t) (blk >> 2) * 210;
+    const int r = blk & 3;
+    uint8_t* b = out + (std::size_t) blk * 210;
+    uint32_t ql[32] = {}, qh[16] = {};
+    for (int g = 0; g < 8; ++g) {
+        const int l = r * 8 + g;
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t low = (t[32 * (j / 2) + l] >> (4 * (j % 2))) & 0x0f0f0f0fu;
+            const uint32_t hb = ((j < 4 ? t[128 + l] : t[160 + l]) >> (2 * (j % 4))) & 0x03030303u;
+            ql[16 * (g / 4) + 8 * (g % 2) + j] |= low << (4 * ((g / 2) % 2));
+            qh[8 * (g / 4) + j] |= hb << (2 * (g % 4));
+        }
+    }
+    const uint8_t* tb = (const uint8_t*) t;
+    for (int k = 0; k < 128; ++k) b[k] = ((const uint8_t*) ql)[k];
+    for (int k = 0; k < 64; ++k) b[128 + k] = ((const uint8_t*) qh)[k];
+    for (int k = 0; k < 16; ++k) b[192 + k] = tb[768 + 16 * r + k];
+    b[208] = tb[832 + 2 * r];
+    b[209] = tb[833 + 2 * r];
+}
+void planar_q6k_tile_host(const uint8_t* src, uint32_t* dst) {
+    auto word = [](const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; };
+    for (int r = 0; r < 4; ++r) {
+        const uint8_t* b = src + r * 210;
+        std::memcpy(dst + 192 + 4 * r, b + 192, 16);
+        std::memcpy((uint8_t*) (dst + 208) + 2 * r, b + 208, 2);
+        for (int g = 0; g < 8; ++g) {
+            uint32_t* lane = dst + r * 8 + g;
+            uint32_t high[2] = {0, 0};
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t* ql = b + 64 * (g / 4) + 32 * (g % 2);
+                const uint32_t low = (word(ql + 4 * j) >> (4 * ((g / 2) % 2))) & 0x0f0f0f0fu;
+                if (j % 2 == 0) lane[32 * (j / 2)] = low; else lane[32 * (j / 2)] |= low << 4;
+                high[j / 4] |= ((word(b + 128 + 32 * (g / 4) + 4 * j) >> (2 * (g % 4))) & 0x03030303u) << (2 * (j % 4));
+            }
+            lane[128] = high[0];
+            lane[160] = high[1];
+        }
+    }
+}
+template<int NC>
+void planar_q6k_launch(const void* w, const void* x, float* y, int n_in, int n_out, cudaStream_t s) {
+    constexpr int R = 2;
+    planar_q6k_kernel<R, NC><<<(n_out + R - 1) / R, dim3(32, R), 0, s>>>((const uint32_t*) w, (const Q81Block*) x, y,
+                                                                         n_in / 32, n_out);
+}
 }  // namespace
 
 bool native_q5k_is_planar(const void* w) {
@@ -4020,6 +4118,32 @@ bool native_q5k_planarize(void* w, int n_in, int n_out, void* stream) {
 }
 
 void* native_q5k_planar_scratch() { return planar_q5k_scratch(); }
+
+bool native_q6k_planarize(void* w, int n_in, int n_out, void* stream) {
+    if (n_in % 256 || ((std::size_t) n_out * (n_in / 256)) % 4 || native_q5k_is_planar(w)) return false;
+    const std::size_t bytes = (std::size_t) n_out * (n_in / 256) * 210;
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    std::vector<uint8_t> raw(bytes);
+    std::vector<uint32_t> packed(bytes / 4);
+    if (cudaMemcpyAsync(raw.data(), w, bytes, cudaMemcpyDeviceToHost, s) != cudaSuccess) return false;
+    cudaStreamSynchronize(s);
+    for (std::size_t t = 0; t < bytes / 840; ++t) planar_q6k_tile_host(raw.data() + t * 840, packed.data() + t * 210);
+    if (cudaMemcpyAsync(w, packed.data(), bytes, cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+    cudaStreamSynchronize(s);
+    planar_q5k_set().emplace_back(w, bytes);
+    if (bytes > planar_q5k_scratch_bytes()) {
+        if (planar_q5k_scratch()) cudaFree(planar_q5k_scratch());
+        if (cudaMalloc(&planar_q5k_scratch(), bytes) != cudaSuccess) { planar_q5k_scratch() = nullptr; return false; }
+        planar_q5k_scratch_bytes() = bytes;
+    }
+    return true;
+}
+
+void native_q6k_planar_unpack(const void* w, void* out, int n_in, int n_out, void* stream) {
+    const int nb = n_out * (n_in / 256);
+    planar_q6k_unpack_kernel<<<(nb + 127) / 128, 128, 0, static_cast<cudaStream_t>(stream)>>>((const uint32_t*) w,
+                                                                                            (uint8_t*) out, nb);
+}
 
 void native_q5k_planar_unpack(const void* w, void* out, int n_in, int n_out, void* stream) {
     const int nb = n_out * (n_in / 256);
@@ -4580,6 +4704,20 @@ bool q6k_rdna1(const void* w, const void* x, float* y, int n_in, int n_out, int 
 
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
+    if (native_q5k_is_planar(weights)) {   // STRATA_PLANAR_Q6K: Citron's tile layout
+        cudaStream_t ps = static_cast<cudaStream_t>(stream);
+        for (int j = 0; j < ncols; j += 4) {
+            const int nj = std::min(4, ncols - j);
+            const auto* xj = static_cast<const Q81Block*>(x_q8_1) + std::size_t(j) * std::size_t(n_in / Q8K);
+            float* yj = y + std::size_t(j) * std::size_t(n_out);
+            if (nj == 1) planar_q6k_launch<1>(weights, xj, yj, n_in, n_out, ps);
+            else if (nj == 2) planar_q6k_launch<2>(weights, xj, yj, n_in, n_out, ps);
+            else if (nj == 3) planar_q6k_launch<3>(weights, xj, yj, n_in, n_out, ps);
+            else planar_q6k_launch<4>(weights, xj, yj, n_in, n_out, ps);
+        }
+        launch_check();
+        return;
+    }
     if (q6_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6_PACKED=1 heads
     validate_shape(n_in, ncols, 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");

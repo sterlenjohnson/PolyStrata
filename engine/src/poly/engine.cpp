@@ -7670,11 +7670,12 @@ ExpertScales Engine::expert_scales(const Layer& L, const int32_t* ids) const {
 
 void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (w.type == 13 && kernels::native_q5k_is_planar(w.p)) {   // STRATA_PLANAR_Q5K
+    if ((w.type == 13 || w.type == 14) && kernels::native_q5k_is_planar(w.p)) {   // STRATA_PLANAR_Q5K / _Q6K
         if (n >= kStageRows || (rows_per_x != 0 && rows_per_x != w.n_out) || xq_is_half) {
             Dev u = w;
             u.p = kernels::native_q5k_planar_scratch();
-            kernels::native_q5k_planar_unpack(w.p, u.p, w.n_in, w.n_out, st_);
+            if (w.type == 13) kernels::native_q5k_planar_unpack(w.p, u.p, w.n_in, w.n_out, st_);
+            else kernels::native_q6k_planar_unpack(w.p, u.p, w.n_in, w.n_out, st_);
             lin_raw(u, x, y, n, xq, rows_per_x, xq_is_half);
             return;
         }
