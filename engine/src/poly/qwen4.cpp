@@ -2166,6 +2166,17 @@ void Qwen4::ple(Block& B, int n) {
 // ---- PLE Background Page Warmup & Mixed-Type Projection Helper ----
 
 void Qwen4::on_loaded() {
+#if !defined(STRATA_GPU_METAL)
+    if (const char* v = std::getenv("STRATA_PLANAR_Q5K"); v && v[0] == '1') {
+        ck(cudaDeviceSynchronize(), "planar sync");
+        int done = 0;
+        for (int il = 0; il < (int) blocks_.size(); ++il) {
+            Dev& w = blocks_[(size_t) il].wqkv_gate;
+            if (w.p && w.type == 13 && kernels::native_q5k_planarize(w.p, w.n_in, w.n_out, st_)) ++done;
+        }
+        std::fprintf(stderr, "strata-poly: STRATA_PLANAR_Q5K: %d attn_qkv_gate matrices in Citron's planar layout\n", done);
+    }
+#endif
     if (has_ple_ && runs(ple_layer_)) start_ple_warmer();
 }
 
@@ -2217,6 +2228,8 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) 
     return false;
 #else
     if (!xq_ || n < 1 || n > 8 || count < 2 || count > 8) return false;
+    for (int k = 0; k < count; ++k)
+        if (ws[k]->type == 13 && kernels::native_q5k_is_planar(ws[k]->p)) return false;   // STRATA_PLANAR_Q5K
     const int n_in = ws[0]->n_in;
     kernels::NativeMmvqMany m{};
     int types[8];

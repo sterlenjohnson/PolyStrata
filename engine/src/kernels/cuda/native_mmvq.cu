@@ -3876,8 +3876,173 @@ void native_add_rms_norm_q8_1(float* x, const float* add, const float* w, float*
     launch_check();
 }
 
+// ---- Planar Q5_K (Citron's compact tile layout, kazuho/citron src/compact.c) ----
+// A tile is 4 consecutive Q5_K blocks (1024 weights, 704 bytes, the same bytes as the GGUF blocks).  Its 32 sub-blocks
+// of 32 weights are its 32 lanes; plane p (words 32p..32p+31) holds lane l's codes 8p..8p+7 as nibbles (low nibble
+// group 2p, high group 2p+1), words 128..159 the fifth bits (bit j of byte b: code 4j+b), and words 160..175 the four
+// blocks' d/dmin/scales.  A wave reads each plane as 128 contiguous bytes.  Not bitwise the stock kernels: a lane sums
+// a whole sub-block and the warp sums lanes.  STRATA_PLANAR_Q5K=1 (Qwen4 attn_qkv_gate).
+namespace {
+void*& planar_q5k_scratch() { static void* p = nullptr; return p; }
+std::size_t& planar_q5k_scratch_bytes() { static std::size_t n = 0; return n; }
+std::vector<std::pair<const void*, std::size_t>>& planar_q5k_set() {
+    static std::vector<std::pair<const void*, std::size_t>> s;
+    return s;
+}
+__device__ __forceinline__ int planar_dot4(int a, int b, int c) {
+#if defined(__HIPCC__)
+    return __builtin_amdgcn_sdot4(a, b, c, false);
+#else
+    return __dp4a(a, b, c);
+#endif
+}
+__device__ __forceinline__ void planar_q5k_sm(const uint8_t* sc, int g, int& d, int& m) {
+    if (g < 4) { d = sc[g] & 63; m = sc[g + 4] & 63; }
+    else { d = (sc[g + 4] & 0xF) | ((sc[g - 4] >> 6) << 4); m = (sc[g + 4] >> 4) | ((sc[g] >> 6) << 4); }
+}
+template<int R, int NC>
+__global__ __launch_bounds__(32 * R) void planar_q5k_kernel(const uint32_t* __restrict__ W, const Q81Block* __restrict__ x,
+                                                          float* __restrict__ y, int nb32, int n_out) {
+    const int row = blockIdx.x * R + threadIdx.y, ln = threadIdx.x;
+    if (row >= n_out) return;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.f;
+#pragma unroll 2
+    for (int i = ln; i < nb32; i += 32) {
+        const int idx = row * nb32 + i, l = idx & 31;
+        const uint32_t* t = W + (std::size_t) (idx >> 5) * 176;
+        const uint32_t hi = t[128 + l];
+        int wv[8];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t w = t[32 * p + l];
+            wv[2 * p] = (int) ((w & 0x0f0f0f0fu) | (((hi >> (2 * p)) & 0x01010101u) << 4));
+            wv[2 * p + 1] = (int) (((w >> 4) & 0x0f0f0f0fu) | (((hi >> (2 * p + 1)) & 0x01010101u) << 4));
+        }
+        const uint32_t* meta = t + 160 + 4 * (l >> 3);
+        int d, m;
+        planar_q5k_sm((const uint8_t*) (meta + 1), l & 7, d, m);
+        const float2 dm = __half22float2(*(const half2*) meta);
+        const float fd = dm.x * (float) d, fm = dm.y * (float) m;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const Q81Block& b = x[(std::size_t) c * nb32 + i];
+            const int* q = (const int*) b.qs;
+            int s = 0, sx = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                s = planar_dot4(wv[j], q[j], s);
+                sx = planar_dot4(0x01010101, q[j], sx);   // the min term on the quantized sum, as Q5KTraits does
+            }
+            acc[c] += __low2float(b.ds) * (fd * (float) s - fm * (float) sx);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float v = acc[c];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, 32);
+        if (ln == 0) y[(std::size_t) c * n_out + row] = v;
+    }
+}
+// planar -> GGUF Q5_K blocks, a thread a block (prefill reads the GGUF layout)
+__global__ void planar_q5k_unpack_kernel(const uint32_t* __restrict__ W, uint8_t* __restrict__ out, int n_blocks) {
+    const int blk = blockIdx.x * blockDim.x + threadIdx.x;
+    if (blk >= n_blocks) return;
+    const uint32_t* t = W + (std::size_t) (blk >> 2) * 176;
+    const int r = blk & 3;
+    uint8_t* b = out + (std::size_t) blk * 176;
+    const uint32_t* meta = t + 160 + 4 * r;
+    for (int k = 0; k < 4; ++k) ((uint32_t*) b)[k] = meta[k];
+    uint32_t qh[8] = {}, qs[32] = {};
+    for (int g = 0; g < 8; ++g) {
+        const int l = r * 8 + g;
+        const uint32_t hi = t[128 + l];
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t low = (t[32 * (j / 2) + l] >> (4 * (j % 2))) & 0x0f0f0f0fu;
+            qs[8 * (g / 2) + j] |= low << (4 * (g % 2));
+            qh[j] |= ((hi >> j) & 0x01010101u) << g;
+        }
+    }
+    for (int j = 0; j < 8; ++j) ((uint32_t*) (b + 16))[j] = qh[j];
+    for (int j = 0; j < 32; ++j) ((uint32_t*) (b + 48))[j] = qs[j];
+}
+void planar_q5k_tile_host(const uint8_t* src, uint32_t* dst) {
+    auto word = [](const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; };
+    for (int r = 0; r < 4; ++r) {
+        const uint8_t* b = src + r * 176;
+        std::memcpy(dst + 160 + 4 * r, b, 16);
+        for (int g = 0; g < 8; ++g) {
+            uint32_t* lane = dst + r * 8 + g;
+            uint32_t high = 0;
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t low = (word(b + 48 + 32 * (g / 2) + 4 * j) >> (4 * (g % 2))) & 0x0f0f0f0fu;
+                if (j % 2 == 0) lane[32 * (j / 2)] = low; else lane[32 * (j / 2)] |= low << 4;
+                high |= ((word(b + 16 + 4 * j) >> g) & 0x01010101u) << j;
+            }
+            lane[128] = high;
+        }
+    }
+}
+template<int NC>
+void planar_q5k_launch(const void* w, const void* x, float* y, int n_in, int n_out, cudaStream_t s) {
+    constexpr int R = 2;
+    planar_q5k_kernel<R, NC><<<(n_out + R - 1) / R, dim3(32, R), 0, s>>>((const uint32_t*) w, (const Q81Block*) x, y,
+                                                                         n_in / 32, n_out);
+}
+}  // namespace
+
+bool native_q5k_is_planar(const void* w) {
+    for (const auto& e : planar_q5k_set())
+        if (e.first == w) return true;
+    return false;
+}
+
+bool native_q5k_planarize(void* w, int n_in, int n_out, void* stream) {
+    if (n_in % 256 || ((std::size_t) n_out * (n_in / 256)) % 4 || native_q5k_is_planar(w)) return false;
+    const std::size_t bytes = (std::size_t) n_out * (n_in / 256) * 176;
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    std::vector<uint8_t> raw(bytes);
+    std::vector<uint32_t> packed(bytes / 4);
+    if (cudaMemcpyAsync(raw.data(), w, bytes, cudaMemcpyDeviceToHost, s) != cudaSuccess) return false;
+    cudaStreamSynchronize(s);
+    for (std::size_t t = 0; t < bytes / 704; ++t) planar_q5k_tile_host(raw.data() + t * 704, packed.data() + t * 176);
+    if (cudaMemcpyAsync(w, packed.data(), bytes, cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+    cudaStreamSynchronize(s);
+    planar_q5k_set().emplace_back(w, bytes);
+    if (bytes > planar_q5k_scratch_bytes()) {
+        if (planar_q5k_scratch()) cudaFree(planar_q5k_scratch());
+        if (cudaMalloc(&planar_q5k_scratch(), bytes) != cudaSuccess) { planar_q5k_scratch() = nullptr; return false; }
+        planar_q5k_scratch_bytes() = bytes;
+    }
+    return true;
+}
+
+void* native_q5k_planar_scratch() { return planar_q5k_scratch(); }
+
+void native_q5k_planar_unpack(const void* w, void* out, int n_in, int n_out, void* stream) {
+    const int nb = n_out * (n_in / 256);
+    planar_q5k_unpack_kernel<<<(nb + 127) / 128, 128, 0, static_cast<cudaStream_t>(stream)>>>((const uint32_t*) w,
+                                                                                            (uint8_t*) out, nb);
+}
+
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
+    if (native_q5k_is_planar(weights)) {   // STRATA_PLANAR_Q5K: Citron's tile layout
+        cudaStream_t ps = static_cast<cudaStream_t>(stream);
+        for (int j = 0; j < ncols; j += 4) {
+            const int nj = std::min(4, ncols - j);
+            const auto* xj = static_cast<const Q81Block*>(x_q8_1) + std::size_t(j) * std::size_t(n_in / Q8K);
+            float* yj = y + std::size_t(j) * std::size_t(n_out);
+            if (nj == 1) planar_q5k_launch<1>(weights, xj, yj, n_in, n_out, ps);
+            else if (nj == 2) planar_q5k_launch<2>(weights, xj, yj, n_in, n_out, ps);
+            else if (nj == 3) planar_q5k_launch<3>(weights, xj, yj, n_in, n_out, ps);
+            else planar_q5k_launch<4>(weights, xj, yj, n_in, n_out, ps);
+        }
+        launch_check();
+        return;
+    }
     validate_shape(n_in, ncols, QK);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);

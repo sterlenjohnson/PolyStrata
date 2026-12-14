@@ -57,6 +57,12 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
 
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);
+/// STRATA_PLANAR_Q5K: repack a device Q5_K matrix in place into Citron's planar tile layout (same bytes); afterwards
+/// native_q5_k_mmvq() on that pointer runs the planar kernel.  Every other reader needs native_q5k_planar_unpack().
+bool native_q5k_planarize(void* w, int n_in, int n_out, void* stream);
+bool native_q5k_is_planar(const void* w);
+void native_q5k_planar_unpack(const void* w, void* out_gguf, int n_in, int n_out, void* stream);
+void* native_q5k_planar_scratch();   ///< GGUF-layout room for the largest planar matrix
 
 // Convenience composition: caller owns scratch sized by native_q8_1_bytes.
 void native_q5_k_f32(const void* weights, const float* x, void* scratch_q8_1,

@@ -7670,6 +7670,24 @@ ExpertScales Engine::expert_scales(const Layer& L, const int32_t* ids) const {
 
 void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (w.type == 13 && kernels::native_q5k_is_planar(w.p)) {   // STRATA_PLANAR_Q5K
+        if (n >= kStageRows || (rows_per_x != 0 && rows_per_x != w.n_out) || xq_is_half) {
+            Dev u = w;
+            u.p = kernels::native_q5k_planar_scratch();
+            kernels::native_q5k_planar_unpack(w.p, u.p, w.n_in, w.n_out, st_);
+            lin_raw(u, x, y, n, xq, rows_per_x, xq_is_half);
+            return;
+        }
+        if (!xq) {
+            kernels::native_quantize_q8_1(x, q8_, w.n_in * n, 1, st_);
+            xq = q8_;
+        }
+        const size_t token = kernels::native_q8_1_bytes(w.n_in);
+        for (int at = 0; at < n; at += 8)
+            kernels::native_mmvq((int) w.type, w.p, (const uint8_t*) xq + (size_t) at * token,
+                                 y + (size_t) at * w.n_out, w.n_in, w.n_out, std::min(8, n - at), st_);
+        return;
+    }
     if (dense_tc_ && !recording_ && (rows_per_x == 0 || rows_per_x == w.n_out) &&
         dense_tc_->mul(blas_, (int) w.type, w.p, w.n_in, w.n_out, x, y, n, st_))
         return;
